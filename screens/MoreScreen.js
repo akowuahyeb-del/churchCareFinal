@@ -175,10 +175,15 @@ useEffect(() => {
 const {
   hasFeature,
   isTrialExpired,
+  isActive,
+  planId,
 } = useSubscription(
   activeEntity?.organizationId,
   activeEntity?.entityId
 );
+const premiumLocked =
+  !isActive ||
+  planId === "free";
 
 
   useEffect(() => {
@@ -367,9 +372,9 @@ case "ApprovalCenter":
 
 .map((item) => {
 
-  let locked =
-  isTrialExpired &&
-  item.key !== "Settings";
+let locked =
+  premiumLocked &&
+  !["Settings", "Help"].includes(item.key);
 
 
          const routes = {

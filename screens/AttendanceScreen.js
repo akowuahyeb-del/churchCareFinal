@@ -142,7 +142,6 @@ export default function AttendanceScreen() {
   const [undoMap, setUndoMap] = useState({});
 
   // ── GEO ──
-  const [locationPermission, requestLocationPermission] = useState(null);
   const [geoActive, setGeoActive] = useState(false);
   const [memberGeoCode, setMemberGeoCode] = useState("");
   const geoWatchRef = useRef(null);
@@ -1466,16 +1465,40 @@ if (
   // ─────────────────────────────────────────────────────────────────
   // GEO MODE
   // ─────────────────────────────────────────────────────────────────
- const startGeoWatch = async () => {
-  if (!settingsLoaded) {
-    Alert.alert(
-      "Loading Settings",
-      "Attendance settings are still loading."
-    );
-    return;
-  }
 
-  if (!attendanceSettings?.geoEnabled) {
+
+ const startGeoWatch = async () => {
+
+ if (isTrialExpired) {
+   Alert.alert(
+     "Premium Feature",
+     "Upgrade your subscription to unlock Geo Attendance.",
+     [
+       {
+         text: "View Plans",
+         onPress: () => navigation.navigate("Subscription"),
+       },
+       {
+         text: "Cancel",
+         style: "cancel",
+       },
+     ]
+   );
+   return;
+ }
+
+ if (!settingsLoaded) {
+
+   Alert.alert(
+     "Loading Settings",
+     "Attendance settings are still loading."
+   );
+
+   return;
+ }
+
+ if (!attendanceSettings?.geoEnabled) {
+
     Alert.alert(
       "Geo Check-in Disabled",
       "Geo attendance has been disabled by the administrator."
@@ -1535,21 +1558,45 @@ if (
     if (geoWatchRef.current) { geoWatchRef.current.remove(); geoWatchRef.current = null; }
     setGeoActive(false);
   };
+const geoMarkPresent = async () => {
 
-  const geoMarkPresent = async () => {
+  if (isTrialExpired) {
+
+    Alert.alert(
+      "Premium Feature",
+      "Upgrade your subscription to unlock Geo Attendance.",
+      [
+        {
+          text: "View Plans",
+          onPress: () => navigation.navigate("Subscription"),
+        },
+        {
+          text: "Cancel",
+          style: "cancel",
+        },
+      ]
+    );
+
+    return;
+  }
+
   if (!settingsLoaded) {
+
     Alert.alert(
       "Loading Settings",
-      "Please wait for attendance settings to load."
+      "Attendance settings are still loading."
     );
+
     return;
   }
 
   if (!attendanceSettings?.geoEnabled) {
+
     Alert.alert(
       "Geo Check-in Disabled",
       "Geo attendance is disabled."
     );
+
     return;
   }
 
@@ -1557,59 +1604,86 @@ if (
     !attendanceSettings?.geoLatitude ||
     !attendanceSettings?.geoLongitude
   ) {
+
     Alert.alert(
       "Church Coordinates Missing",
       "Configure church GPS coordinates first."
     );
+
     return;
   }
-    const member = members.find(
-      m => m.id === memberGeoCode.trim() || m.memberCode === memberGeoCode.trim()
-    );
-    if (!member) { Alert.alert("Not Found"); return; }
-    if (attendance[member.id]) { Alert.alert("Already Marked", `${member.name} already recorded.`); return; }
 
-   try {
-  const loc = await Location.getCurrentPositionAsync({
-    accuracy: Location.Accuracy.High,
-  });
-
-  const dist = haversineDistance(
-    loc.coords.latitude,
-    loc.coords.longitude,
-    CHURCH_COORDS.latitude,
-    CHURCH_COORDS.longitude
+  const member = members.find(
+    m =>
+      m.id === memberGeoCode.trim() ||
+      m.memberCode === memberGeoCode.trim()
   );
 
-  console.log("===== GEO CHECK =====");
-  console.log("Church:", CHURCH_COORDS);
-  console.log("User:", loc.coords);
-  console.log("Distance:", dist);
-  console.log("Radius:", GEO_RADIUS_METERS);
+  if (!member) {
+    Alert.alert("Not Found");
+    return;
+  }
 
-  if (dist > GEO_RADIUS_METERS) {
+  if (attendance[member.id]) {
     Alert.alert(
-      "Out of Range",
-      `${member.name} is ${Math.round(dist)}m away from the church. Allowed radius is ${GEO_RADIUS_METERS}m.`
+      "Already Marked",
+      `${member.name} already recorded.`
     );
     return;
   }
 
-} catch (e) {
-  console.log("❌ Geo verification failed:", e);
+  try {
+
+    const loc = await Location.getCurrentPositionAsync({
+      accuracy: Location.Accuracy.High,
+    });
+
+    const dist = haversineDistance(
+      loc.coords.latitude,
+      loc.coords.longitude,
+      CHURCH_COORDS.latitude,
+      CHURCH_COORDS.longitude
+    );
+
+    console.log("===== GEO CHECK =====");
+    console.log("Church:", CHURCH_COORDS);
+    console.log("User:", loc.coords);
+    console.log("Distance:", dist);
+    console.log("Radius:", GEO_RADIUS_METERS);
+
+    if (dist > GEO_RADIUS_METERS) {
+
+      Alert.alert(
+        "Out of Range",
+        `${member.name} is ${Math.round(
+          dist
+        )}m away from the church. Allowed radius is ${GEO_RADIUS_METERS}m.`
+      );
+
+      return;
+    }
+
+  } catch (e) {
+
+    console.log("❌ Geo verification failed:", e);
+
+    Alert.alert(
+      "Location Error",
+      "Unable to verify GPS location. Please enable location services and try again."
+    );
+
+    return;
+  }
+
+  await toggleAttendance(member, "present");
 
   Alert.alert(
-    "Location Error",
-    "Unable to verify GPS location. Please enable location services and try again."
+    "✅ Checked In",
+    `${member.name} marked Present via Geo.`
   );
 
-  return;
-}
-
-    await toggleAttendance(member, "present");
-    Alert.alert("✅ Checked In", `${member.name} marked Present via Geo.`);
-    setMemberGeoCode("");
-  };
+  setMemberGeoCode("");
+};
 
   // ─────────────────────────────────────────────────────────────────
   // QR SCAN
@@ -1725,25 +1799,36 @@ console.log(
   const modeTabs = [
     { key: "manual", label: "Manual", icon: "pencil-outline" },
     { key: "qr", label: "QR Scan", icon: "qr-code-outline" },
-    ...(attendanceSettings?.allowSelfCheckin
-      ? [{ key: "selfqr", label: "Self QR", icon: "phone-portrait-outline" }]
-      : []),
-    ...(attendanceSettings?.geoEnabled !== false
-  ? [{
-      key: "geo",
-      label: "Geo",
-      icon: "location-outline",
-    }]
-  : []),
+    ...(attendanceSettings?.allowSelfCheckin &&
+ !isTrialExpired
+ ? [{ key: "selfqr", label: "Self QR" }]
+ : []),
+  ...(attendanceSettings?.geoEnabled !== false &&
+ !isTrialExpired
+ ? [{
+     key: "geo",
+     label: "Geo",
+     icon: "location-outline",
+   }]
+ : []),
   ];
-  useEffect(() => {
+
+useEffect(() => {
+
   if (
     mode === "geo" &&
-    attendanceSettings?.geoEnabled === false
+    (
+      attendanceSettings?.geoEnabled === false ||
+      isTrialExpired
+    )
   ) {
+
     setMode("manual");
+
   }
-}, [mode, attendanceSettings?.geoEnabled]);
+
+}, [mode, attendanceSettings?.geoEnabled, isTrialExpired]);
+
 
 
   const SERVICES = attendanceSettings?.serviceOptions || [];

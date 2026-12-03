@@ -107,14 +107,25 @@ export default function HomeScreen({ route }) {
   const [activeEntity, setActiveEntity] = useState(null);
   const [churchName, setChurchName] = useState("");
   const [entities, setEntities] = useState([]);
-const {
+
+  const {
   hasFeature,
   isTrialExpired,
+  isActive,
   planId,
 } = useSubscription(
   activeEntity?.organizationId,
   activeEntity?.entityId
 );
+
+const premiumLocked =
+  !isActive ||
+  planId === "free";
+
+  console.log("SUBSCRIPTION DEBUG");
+console.log("planId =", planId);
+console.log("isActive =", isActive);
+console.log("premiumLocked =", premiumLocked);
 
   const [scanned, setScanned] = useState(false);
   const [carouselItems, setCarouselItems] = useState([]);
@@ -1412,7 +1423,7 @@ hasFeature(
 {
   icon: "medkit-outline",
   label: "Pastoral",
-  locked: isTrialExpired,
+  locked: premiumLocked,
   onPress: () =>
     navigation.navigate("PastoralRequest")
 },
@@ -1420,7 +1431,7 @@ hasFeature(
 can("view_reports") && {
   icon: "bar-chart-outline",
   label: "Reports",
-  locked: isTrialExpired,
+  locked: premiumLocked,
   onPress: () => navigation.navigate("AdminDashboard")
 },
 
@@ -1428,14 +1439,14 @@ can("view_reports") && {
  hasRole("media")) && {
   icon: "cloud-upload-outline",
   label: "Upload",
-  locked: isTrialExpired,
+  locked: premiumLocked,
   onPress: () => setShowUpload(true)
 },
 
 hasRole("admin") && {
   icon: "images-outline",
   label: "Carousel",
-  locked: isTrialExpired,
+  locked: premiumLocked,
   onPress: () =>
     navigation.navigate(
       "ManageCarousel"
@@ -1447,7 +1458,7 @@ hasRole("admin") && {
       {
   icon: "heart-outline",
   label: "Donate",
-  locked: isTrialExpired,
+  locked: premiumLocked,
   onPress: () =>
   navigation.navigate("Donate", {
   viewerUid:
@@ -1475,14 +1486,14 @@ hasRole("admin") && {
       {
         icon: "help-circle-outline",
         label: "Help",
-        locked: isTrialExpired,
+        locked: premiumLocked,
         onPress: () => navigation.navigate("Help")
       },
 
      {
   icon: "qr-code-outline",
   label: "QR Code",
-  locked: isTrialExpired,
+  locked: !hasFeature(FEATURES.QR_GENERATOR),
   onPress: () => setQrModal(true)
 }
 

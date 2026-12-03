@@ -418,17 +418,24 @@ const organizationId = activeEntity?.organizationId;
 const entityId = CHURCH_ID;
 const viewerName = CHURCH_NAME || "Admin";
 const [pendingCount, setPendingCount] = useState(0);
-const planId = activeEntity?.subscription?.plan || "free";
+
+
 const {
   plan,
   status,
   daysLeftInTrial,
   isTrialExpired,
+  isActive,
+  planId,
   hasFeature,
 } = useSubscription(
   organizationId,
   entityId
 );
+
+const premiumLocked =
+  !isActive ||
+  planId === "free";
 
   
 
@@ -1205,7 +1212,7 @@ const handleRemovePin = () => {
   style={styles.approvalRow}
   onPress={() => {
 
-    if (isTrialExpired) {
+    if ( premiumLocked) {
       showUpgradePrompt();
       return;
     }
@@ -1242,7 +1249,7 @@ const handleRemovePin = () => {
       : ""}
   </Text>
 
-  {isTrialExpired && (
+  { premiumLocked && (
     <View
       style={{
         marginLeft: 8,
@@ -1342,13 +1349,14 @@ const handleRemovePin = () => {
   label="Attendance Settings"
   sub="QR, Geo Attendance and Check-In Rules"
   badge={
-    isTrialExpired
+    premiumLocked
+
       ? "PREMIUM"
       : undefined
   }
   onPress={() => {
 
-    if (isTrialExpired) {
+    if ( premiumLocked) {
       showUpgradePrompt();
       return;
     }
@@ -1359,103 +1367,111 @@ const handleRemovePin = () => {
   }}
   color="#27AE60"
 />
-
 <TapRow
-  icon="people-outline"
-  label="Group Attendance"
-  sub="Record attendance for choirs, teams & groups"
-  badge={
-    isTrialExpired
-      ? "PREMIUM"
-      : undefined
-  }
-  onPress={() => {
-
-    if (isTrialExpired) {
-      showUpgradePrompt();
-      return;
-    }
-
-    navigation.navigate(
-      "GroupAttendance"
-    );
-  }}
-  color="#7C3AED"
-/>
-
-
-<TapRow
-  icon="airplane-outline"
-  label="Member Mobility"
-  sub="Tag students, transients & visiting members"
-  badge={
-    isTrialExpired
-      ? "PREMIUM"
-      : undefined
-  }
-  onPress={() => {
-
-    if (isTrialExpired) {
-      showUpgradePrompt();
-      return;
-    }
-
-    navigation.navigate(
-      "MemberMobility"
-    );
-  }}
-  color="#0984E3"
-/>
-
-<TapRow
-  icon="git-branch-outline"
-  label="Concurrent Sessions"
-  sub="View all live sessions running simultaneously"
-  badge={
-    isTrialExpired
-      ? "PREMIUM"
-      : undefined
-  }
-  onPress={() => {
-
-    if (isTrialExpired) {
-      showUpgradePrompt();
-      return;
-    }
-
-    navigation.navigate(
-      "ConcurrentSessions"
-    );
-  }}
-  color="#27AE60"
-/>
-
-              
-     <TapRow
-  icon="people-outline"
-  label="Manage Roles"
-  sub="Assign roles to members"
-  badge={
-  isTrialExpired
-    ? "PREMIUM"
-    : undefined
+ icon="people-outline"
+ label="Group Attendance"
+ sub="Record attendance for choirs, teams & groups"
+ badge={
+ premiumLocked
+ ? "PREMIUM"
+ : undefined
 }
-  onPress={() => navigation.navigate("Roles")}
-  color="#0984E3"
-/>         
+ onPress={() => {
+
+ if (premiumLocked) {
+   showUpgradePrompt();
+   return;
+ }
+
+ navigation.navigate("GroupAttendance");
+ }}
+ color="#7C3AED"
+/>
+
+
+<TapRow
+ icon="airplane-outline"
+ label="Member Mobility"
+ sub="Tag students, transients & visiting members"
+ badge={
+ premiumLocked
+ ? "PREMIUM"
+ : undefined
+}
+ onPress={() => {
+
+ if (premiumLocked) {
+   showUpgradePrompt();
+   return;
+ }
+
+ navigation.navigate("MemberMobility");
+ }}
+ color="#0984E3"
+/>
+
+<TapRow
+ icon="git-branch-outline"
+ label="Concurrent Sessions"
+ sub="View all live sessions running simultaneously"
+ badge={
+ premiumLocked
+ ? "PREMIUM"
+ : undefined
+}
+ onPress={() => {
+
+ if (premiumLocked) {
+   showUpgradePrompt();
+   return;
+ }
+
+ navigation.navigate("ConcurrentSessions");
+ }}
+ color="#27AE60"
+/>
+              
+  <TapRow
+ icon="people-outline"
+ label="Manage Roles"
+ sub="Assign roles to members"
+ badge={
+ premiumLocked
+ ? "PREMIUM"
+ : undefined
+}
+ onPress={() => {
+
+ if (premiumLocked) {
+   showUpgradePrompt();
+   return;
+ }
+
+ navigation.navigate("Roles");
+ }}
+ color="#0984E3"
+/>      
               
               <TapRow
   icon="git-network-outline"
   label="Organisation Structure"
   sub="View governance hierarchy"
   badge={
-  isTrialExpired
+  premiumLocked
+
     ? "PREMIUM"
     : undefined
 }
-  onPress={() =>
-    navigation.navigate("OrganisationStructure")
-  }
+  onPress={() => {
+
+ if (premiumLocked) {
+   showUpgradePrompt();
+   return;
+ }
+
+ navigation.navigate("OrganisationStructure");
+}}
+
   color="#00B894"
 />
     <TapRow
@@ -1463,11 +1479,20 @@ const handleRemovePin = () => {
   label="Organisation Hierarchy"
   sub="Set up your church structure"
   badge={
-  isTrialExpired
+  premiumLocked
+
     ? "PREMIUM"
     : undefined
 }
-  onPress={() => navigation.navigate("OrganisationManage")}
+ onPress={() => {
+
+ if (premiumLocked) {
+   showUpgradePrompt();
+   return;
+ }
+
+ navigation.navigate("OrganisationManage");
+}}
   color="#4B3F72"
 />
 <TapRow
@@ -1475,46 +1500,25 @@ const handleRemovePin = () => {
   label="Customise Church Identity"
   sub="Manage organisation code and abbreviations"
   badge={
-  isTrialExpired
+  premiumLocked
+
     ? "PREMIUM"
     : undefined
 }
-  onPress={() =>
-    navigation.navigate(
-      "OrganizationIdentity"
-    )
-  }
+  onPress={() => {
+
+ if (premiumLocked) {
+   showUpgradePrompt();
+   return;
+ }
+
+ navigation.navigate(
+   "OrganizationIdentity"
+ );
+}}
   color="#4B3F72"
 />
 
-
-
-<TapRow icon="people-outline"       label="Group Attendance"
-  sub="Record attendance for choirs, teams & groups"
-  badge={
-  isTrialExpired
-    ? "PREMIUM"
-    : undefined
-}
-  onPress={() => navigation.navigate("GroupAttendance")} color="#7C3AED" />
-
-<TapRow icon="airplane-outline"     label="Member Mobility"
-  sub="Tag students, transients & visiting members"
-  badge={
-  isTrialExpired
-    ? "PREMIUM"
-    : undefined
-}
-  onPress={() => navigation.navigate("MemberMobility")} color="#0984E3" />
-
-<TapRow icon="git-branch-outline"   label="Concurrent Sessions"
-  sub="View all live sessions running simultaneously"
-  badge={
-  isTrialExpired
-    ? "PREMIUM"
-    : undefined
-}
-  onPress={() => navigation.navigate("ConcurrentSessions")} color="#27ae60" />
 
             </View>
           </>
@@ -1650,13 +1654,13 @@ const handleRemovePin = () => {
         sub="Create QR for attendance, events, and more"
         color="#4B3F72"
         badge={
-          isTrialExpired
+           premiumLocked
             ? "PREMIUM"
             : "NEW"
         }
         onPress={() => {
 
-          if (isTrialExpired) {
+          if ( premiumLocked) {
             navigation.navigate(
               "Subscription"
             );
@@ -1685,13 +1689,13 @@ const handleRemovePin = () => {
   label="Transfer Request"
   sub="Open transfer request screen"
   badge={
-    isTrialExpired
+     premiumLocked
       ? "PREMIUM"
       : undefined
   }
   onPress={() => {
 
-    if (isTrialExpired) {
+    if ( premiumLocked) {
       showUpgradePrompt();
       return;
     }

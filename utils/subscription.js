@@ -241,19 +241,33 @@ const isCanceledAndExpired =
   subscription?.currentPeriodEnd &&
   new Date(subscription.currentPeriodEnd) <
     new Date();
+    const isSubscriptionExpired =
+  subscription?.status === "active" &&
+  subscription?.currentPeriodEnd &&
+  new Date(subscription.currentPeriodEnd) <
+    new Date() &&
+  !subscription?.waiverApproved &&
+  !subscription?.waiver?.active;
 
 const effectivePlanId =
-  isTrialExpired ||
-  isCanceledAndExpired
+  (
+    isTrialExpired ||
+    isCanceledAndExpired ||
+    isSubscriptionExpired
+  )
     ? "free"
     : planId;
-  const isActive =
-  (
-    subscription?.status === "active" ||
-    subscription?.status === "trialing" ||
-    subscription?.status === "canceled"
-  ) &&
-  !isCanceledAndExpired;
+
+
+ const isActive =
+(
+  subscription?.status === "active" ||
+  subscription?.status === "trialing" ||
+  subscription?.status === "canceled"
+) &&
+!isCanceledAndExpired &&
+!isSubscriptionExpired;
+
 
   const daysLeftInTrial = subscription?.trialEndsAt
     ? Math.max(0, Math.ceil((new Date(subscription.trialEndsAt) - new Date()) / 86400000))
@@ -337,10 +351,15 @@ const effectivePlanId =
   planId: effectivePlanId,
 
 
-  status:
-    isCanceledAndExpired
-      ? "free"
-      : subscription?.status || "free",
+ status:
+  (
+    isCanceledAndExpired ||
+    isSubscriptionExpired
+  )
+    ? "expired"
+    : subscription?.status || "free",
+
+
   isActive,
   isTrialExpired,
   daysLeftInTrial,
