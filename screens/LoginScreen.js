@@ -89,27 +89,79 @@ async function loadMemberRolesAndPermissions(userData) {
   };
 }
 
-// FIX: writes both keys HomeScreen actually reads from, in one place,
-// so "currentUser" and "userRoles" can never fall out of sync again.
 async function persistSession(userData) {
-  const { memberId, memberRoles, memberPermissions, combinedRoles } =
-    await loadMemberRolesAndPermissions(userData);
+  console.log("🔥 PERSIST SESSION FUNCTION EXECUTED");
+
+  // Get the authenticated Firebase user
+  const firebaseUser = auth.currentUser;
+
+  if (!firebaseUser || firebaseUser.uid !== userData.uid) {
+    throw new Error("Firebase authentication session is invalid.");
+  }
+
+  // Read Firebase custom claims
+  const tokenResult = await firebaseUser.getIdTokenResult(true);
+  console.log(
+  "FIREBASE CUSTOM CLAIM ROLE:",
+  tokenResult.claims.role
+);
+
+  const isSuperAdmin =
+    tokenResult.claims.role === "super_admin";
+
+  // Firebase custom claims are authoritative for Super Admin
+  const verifiedUserData = {
+    ...userData,
+    role: isSuperAdmin
+      ? "super_admin"
+      : userData.role === "super_admin"
+        ? "member"
+        : userData.role,
+  };
+
+  // Load existing ChurchCare roles and permissions
+  const {
+    memberId,
+    memberPermissions,
+    combinedRoles,
+  } = await loadMemberRolesAndPermissions(verifiedUserData);
+
+  // Prevent a Firestore member record from granting Super Admin
+  const verifiedRoles = combinedRoles.filter(
+    (role) => role !== "super_admin"
+  );
+
+  if (isSuperAdmin) {
+    verifiedRoles.push("super_admin");
+
+    if (!verifiedRoles.includes("admin")) {
+      verifiedRoles.push("admin");
+    }
+  }
 
   const sessionUser = {
-  ...userData,
-  memberId,
-  roles: combinedRoles,
-  permissions: memberPermissions,
-};
-
+    ...verifiedUserData,
+    memberId,
+    roles: verifiedRoles,
+    permissions: memberPermissions,
+  };
 
   await AsyncStorage.setItem("isLoggedIn", "true");
-  await AsyncStorage.setItem("currentUser", JSON.stringify(sessionUser));
-  // FIX: this line did not exist anywhere in the file. HomeScreen's
-  // loadRoles() reads exactly this key — without it, HomeScreen always
-  // fell through to its fallback branch regardless of the user's
-  // actual role.
-  await AsyncStorage.setItem("userRoles", JSON.stringify(combinedRoles));
+
+  await AsyncStorage.setItem(
+    "currentUser",
+    JSON.stringify(sessionUser)
+  );
+
+  await AsyncStorage.setItem(
+    "userRoles",
+    JSON.stringify(verifiedRoles)
+  );
+
+  console.log(
+    "Firebase Super Admin verified:",
+    isSuperAdmin
+  );
 
   return sessionUser;
 }

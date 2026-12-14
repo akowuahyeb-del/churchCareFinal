@@ -81,6 +81,25 @@ const seedTrialSubscription = async (
 
 export function useSubscription(organizationId, entityId) {
   const [subscription, setSubscription] = useState(null);
+
+  // ============================================
+// SUBSCRIPTION EXPIRATION TIMER
+// ============================================
+
+// Current time used for subscription validation
+const [currentTime, setCurrentTime] = useState(
+  Date.now()
+);
+
+// Recheck subscription validity every minute
+useEffect(() => {
+  const interval = setInterval(() => {
+    setCurrentTime(Date.now());
+  }, 60000);
+
+  return () => clearInterval(interval);
+}, []);
+
 const [usage, setUsage] = useState({
   members: 0,
   admins: 0
@@ -89,47 +108,91 @@ const [usage, setUsage] = useState({
   const [planOverrides, setPlanOverrides] =
   useState({});
 
+// ============================================
+// REAL-TIME SUBSCRIPTION LISTENER
+// ============================================
 
-  // ✅ Real-time — an upgrade/downgrade or a webhook-driven status change
-  // (e.g. payment failed → past_due) reflects everywhere instantly,
-  // without anyone needing to reopen the app.
-  useEffect(() => {
-    if (!organizationId || !entityId) return;
+useEffect(() => {
+  let cancelled = false;
+  let unsubscribe = null;
 
-    const ref = subRef(
-  organizationId,
-  entityId
-);
-    let unsub;
+  // Reset subscription when switching organizations
+  setSubscription(null);
+  setLoading(true);
 
-   const init = async () => {
-  const ref = subRef(
-    organizationId,
-    entityId
-  );
-
-  const snap = await getDoc(ref);
-
-  if (!snap.exists()) {
-    await seedTrialSubscription(
-      organizationId,
-      entityId
-    );
+  if (!organizationId || !entityId) {
+    setLoading(false);
+    return;
   }
 
-  unsub = onSnapshot(ref, (s) => {
-    setSubscription(
-      s.exists() ? s.data() : null
-    );
+  const ref = subRef(organizationId, entityId);
 
-    setLoading(false);
-  });
-};
+  const initializeSubscription = async () => {
+    try {
+      const snap = await getDoc(ref);
 
-init();
+      if (cancelled) return;
 
-return () => unsub && unsub();
+      // Seed trial only if subscription does not exist
+      if (!snap.exists()) {
+        await seedTrialSubscription(
+          organizationId,
+          entityId
+        );
 
+        if (cancelled) return;
+      }
+
+      // Listen for real-time subscription updates
+      unsubscribe = onSnapshot(
+        ref,
+
+        (snapshot) => {
+          if (cancelled) return;
+
+          setSubscription(
+            snapshot.exists()
+              ? snapshot.data()
+              : null
+          );
+
+          setLoading(false);
+        },
+
+        (error) => {
+          if (cancelled) return;
+
+          console.log(
+            "❌ Subscription listener error:",
+            error
+          );
+
+          setSubscription(null);
+          setLoading(false);
+        }
+      );
+    } catch (error) {
+      if (cancelled) return;
+
+      console.log(
+        "❌ Subscription initialization error:",
+        error
+      );
+
+      setSubscription(null);
+      setLoading(false);
+    }
+  };
+
+  initializeSubscription();
+
+  return () => {
+    cancelled = true;
+
+    if (unsubscribe) {
+      unsubscribe();
+    }
+  };
 }, [organizationId, entityId]);
 
   // ✅ Live usage counts — what limits actually check against
@@ -203,85 +266,167 @@ return () => unsub && unsub();
  const planId =
   subscription?.planId || "free";
 
-const basePlan =
-  getPlan(planId);
+// ============================================
+// BASE PLAN AND PLAN OVERRIDES
+// ============================================
 
-const override =
-  planOverrides?.[planId];
+const basePlan = getPlan(planId);
 
-const plan = override
+const override = planOverrides?.[planId];
+
+const configuredPlan = override
   ? {
       ...basePlan,
 
       price:
-        override.price,
+        override.price ?? basePlan.price,
 
       limits: {
         ...basePlan.limits,
 
         maxMembers:
-          override.maxMembers,
+          override.maxMembers ??
+          basePlan.limits?.maxMembers,
 
         maxAdmins:
-          override.maxAdmins,
+          override.maxAdmins ??
+          basePlan.limits?.maxAdmins,
       },
     }
   : basePlan;
 
-  // ✅ A trial that's run out behaves like Free until they actually pay —
-  // no feature silently stays unlocked forever just because trialing
-  // was the status at signup.
+ // ============================================
+// SUBSCRIPTION EXPIRATION VALIDATION
+// ============================================
+
+const now = currentTime;
+
+// Safely validate expiration dates
+const isValidFutureDate = (date) => {
+  if (!date) return false;
+
+  const timestamp =
+    typeof date?.toMillis === "function"
+      ? date.toMillis()
+      : new Date(date).getTime();
+
+  return (
+    Number.isFinite(timestamp) &&
+    timestamp > now
+  );
+};
+
+// Check whether an approved waiver is valid
+const hasValidWaiver =
+  subscription?.waiver?.active === true &&
+  isValidFutureDate(
+    subscription?.waiver?.expiresAt
+  );
+
+// Trial expiration
 const isTrialExpired =
   subscription?.status === "trialing" &&
-  subscription?.trialEndsAt &&
-  new Date(subscription.trialEndsAt) < new Date();
+  !isValidFutureDate(
+    subscription?.trialEndsAt
+  );
 
+// Cancellation expiration
 const isCanceledAndExpired =
-  subscription?.cancelAtPeriodEnd === true &&
-  subscription?.currentPeriodEnd &&
-  new Date(subscription.currentPeriodEnd) <
-    new Date();
-    const isSubscriptionExpired =
-  subscription?.status === "active" &&
-  subscription?.currentPeriodEnd &&
-  new Date(subscription.currentPeriodEnd) <
-    new Date() &&
-  !subscription?.waiverApproved &&
-  !subscription?.waiver?.active;
-
-const effectivePlanId =
   (
-    isTrialExpired ||
-    isCanceledAndExpired ||
-    isSubscriptionExpired
-  )
-    ? "free"
-    : planId;
+    subscription?.status === "canceled" ||
+    subscription?.cancelAtPeriodEnd === true
+  ) &&
+  !isValidFutureDate(
+    subscription?.currentPeriodEnd
+  );
+
+// Paid subscription expiration
+const isSubscriptionExpired =
+  subscription?.status === "active" &&
+  !isValidFutureDate(
+    subscription?.currentPeriodEnd
+  ) &&
+  !hasValidWaiver;
+
+// ============================================
+// EFFECTIVE SUBSCRIPTION ACCESS
+// ============================================
+
+// Determine whether subscription is valid
+const isActive =
+  (
+    (
+      subscription?.status === "active" &&
+      (
+        isValidFutureDate(
+          subscription?.currentPeriodEnd
+        ) ||
+        hasValidWaiver
+      )
+    ) ||
+    (
+      subscription?.status === "trialing" &&
+      !isTrialExpired
+    ) ||
+    (
+      subscription?.status === "canceled" &&
+      !isCanceledAndExpired
+    )
+  ) &&
+  !isCanceledAndExpired &&
+  !isSubscriptionExpired;
+
+// Automatically downgrade expired subscriptions
+const effectivePlanId =
+  isActive ? planId : "free";
 
 
- const isActive =
-(
-  subscription?.status === "active" ||
-  subscription?.status === "trialing" ||
-  subscription?.status === "canceled"
-) &&
-!isCanceledAndExpired &&
-!isSubscriptionExpired;
+  // ============================================
+// EFFECTIVE PLAN LIMITS
+// ============================================
+
+// Expired subscriptions must use Free-plan limits
+const plan = isActive
+  ? configuredPlan
+  : getPlan("free");
 
 
-  const daysLeftInTrial = subscription?.trialEndsAt
-    ? Math.max(0, Math.ceil((new Date(subscription.trialEndsAt) - new Date()) / 86400000))
+
+// ============================================
+// REMAINING TRIAL DAYS
+// ============================================
+
+const trialEndTimestamp =
+  typeof subscription?.trialEndsAt?.toMillis === "function"
+    ? subscription.trialEndsAt.toMillis()
+    : subscription?.trialEndsAt
+      ? new Date(subscription.trialEndsAt).getTime()
+      : NaN;
+
+const daysLeftInTrial =
+  Number.isFinite(trialEndTimestamp)
+    ? Math.max(
+        0,
+        Math.ceil(
+          (trialEndTimestamp - currentTime) / 86400000
+        )
+      )
     : 0;
 
   const hasFeature = (feature) =>
     isActive && !isTrialExpired && planHasFeature(effectivePlanId, feature);
 
  const checkLimit = (limitKey, usageKey) => {
-  const overrides =
-    subscription?.overrides || {};
+// Premium overrides and add-ons apply
+// only while the subscription is valid.
 
-  const addons =
-    subscription?.addons || {};
+const overrides = isActive
+  ? subscription?.overrides || {}
+  : {};
+
+const addons = isActive
+  ? subscription?.addons || {}
+  : {};
 
  let limit =
   plan.limits?.[limitKey];
@@ -350,9 +495,10 @@ const effectivePlanId =
   planOverrides,
   planId: effectivePlanId,
 
-
- status:
+// Return the actual effective subscription status
+status:
   (
+    isTrialExpired ||
     isCanceledAndExpired ||
     isSubscriptionExpired
   )
