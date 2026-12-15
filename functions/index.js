@@ -194,16 +194,19 @@ exports.submitOrganizationRegistration =
 exports.searchOrganizationNetworks =
   require("./orgHierarchy")
     .searchOrganizationNetworks;
-    const {
+   
+const {
   deactivateOrganization,
   reinstateOrganization,
+  organizationLifecycleWorker,
+  organizationLifecycleRecovery,
 } = require("./orgLifecycle");
 
-exports.deactivateOrganization =
-  deactivateOrganization;
+exports.deactivateOrganization = deactivateOrganization;
+exports.reinstateOrganization = reinstateOrganization;
+exports.organizationLifecycleWorker = organizationLifecycleWorker;
+exports.organizationLifecycleRecovery = organizationLifecycleRecovery;
 
-exports.reinstateOrganization =
-  reinstateOrganization;
   const notifications = require("./notifications");
 exports.sendChurchBroadcast =
   notifications.sendChurchBroadcast;
