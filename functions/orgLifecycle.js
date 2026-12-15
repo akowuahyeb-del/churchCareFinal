@@ -1,8 +1,8 @@
 // functions/orgLifecycle.js
 //
 // Organization deactivation and reinstatement.
-// Supports background processing, large organizations,
-// entity status preservation, and lifecycle recovery.
+// Background processing, retry safety, entity status preservation,
+// and scheduled recovery.
 
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { onDocumentUpdated } = require("firebase-functions/v2/firestore");
@@ -13,7 +13,31 @@ const { randomUUID } = require("crypto");
 const db = getFirestore();
 
 const PROCESSING_TIMEOUT_MS = 15 * 60 * 1000;
+const RECOVERY_DELAY_MS = 15 * 60 * 1000;
 const MAX_RECOVERY_ATTEMPTS = 5;
+
+// --------------------------------------------------
+// Helpers
+// --------------------------------------------------
+
+function nowISO() {
+  return new Date().toISOString();
+}
+
+function isProcessing(status) {
+  return status === "deactivating" || status === "reinstating";
+}
+
+function parseTime(value) {
+  if (!value) return 0;
+
+  if (typeof value.toMillis === "function") {
+    return value.toMillis();
+  }
+
+  const parsed = new Date(value).getTime();
+  return Number.isFinite(parsed) ? parsed : 0;
+}
 
 // --------------------------------------------------
 // Authorization
@@ -33,10 +57,7 @@ async function requireSuperAdmin(request) {
     .doc(request.auth.uid)
     .get();
 
-  if (
-    userSnap.exists &&
-    userSnap.data().role === "super_admin"
-  ) {
+  if (userSnap.exists && userSnap.data().role === "super_admin") {
     return;
   }
 
@@ -47,19 +68,8 @@ async function requireSuperAdmin(request) {
 }
 
 // --------------------------------------------------
-// Lifecycle helpers
+// Notifications and activity
 // --------------------------------------------------
-
-function nowISO() {
-  return new Date().toISOString();
-}
-
-function isProcessing(status) {
-  return (
-    status === "deactivating" ||
-    status === "reinstating"
-  );
-}
 
 async function recordActivity(data) {
   await db.collection("platformActivity").add({
@@ -83,13 +93,33 @@ async function notifyOrganization(org, organizationId, data) {
     });
 }
 
+async function safelyNotify(org, organizationId, data) {
+  try {
+    await notifyOrganization(org, organizationId, data);
+  } catch (error) {
+    console.error(
+      `Notification failed for ${organizationId}:`,
+      error
+    );
+  }
+}
+
+async function safelyRecordActivity(data) {
+  try {
+    await recordActivity(data);
+  } catch (error) {
+    console.error("Platform activity logging failed:", error);
+  }
+}
+
 // --------------------------------------------------
 // Entity processing
 // --------------------------------------------------
 
 async function processOrganizationEntities(
   organizationId,
-  action
+  action,
+  operationId
 ) {
   const entitiesRef = db
     .collection("organizations")
@@ -97,9 +127,10 @@ async function processOrganizationEntities(
     .collection("entities");
 
   const writer = db.bulkWriter();
+  const writePromises = [];
 
-  let failedWrites = 0;
   let processed = 0;
+  let failedWrites = 0;
 
   writer.onWriteError((error) => {
     if (error.failedAttempts < 3) {
@@ -109,7 +140,7 @@ async function processOrganizationEntities(
     failedWrites++;
 
     console.error(
-      "Lifecycle write failed:",
+      "Lifecycle entity write failed:",
       error.documentRef.path,
       error
     );
@@ -120,14 +151,16 @@ async function processOrganizationEntities(
   try {
     const entitiesSnap = await entitiesRef.get();
 
-    const writePromises = [];
-
     for (const entityDoc of entitiesSnap.docs) {
       const entity = entityDoc.data();
 
       if (action === "deactivate") {
-        // Preserve the original status only once.
-        // This allows retries without losing it.
+        if (
+          entity.lifecycleDeactivationOperationId === operationId &&
+          entity.status === "inactive"
+        ) {
+          continue;
+        }
 
         const originalStatus =
           entity.statusBeforeDeactivation ??
@@ -139,9 +172,18 @@ async function processOrganizationEntities(
             statusBeforeDeactivation: originalStatus,
             status: "inactive",
             deactivatedAt: nowISO(),
+            lifecycleDeactivationOperationId: operationId,
+            lifecycleReinstatementOperationId: null,
           })
         );
+
       } else if (action === "reinstate") {
+        if (
+          entity.lifecycleReinstatementOperationId === operationId
+        ) {
+          continue;
+        }
+
         const originalStatus =
           entity.statusBeforeDeactivation ?? "active";
 
@@ -151,8 +193,10 @@ async function processOrganizationEntities(
             statusBeforeDeactivation: null,
             deactivatedAt: null,
             reinstatedAt: nowISO(),
+            lifecycleReinstatementOperationId: operationId,
           })
         );
+
       } else {
         throw new Error(
           `Unsupported lifecycle action: ${action}`
@@ -180,9 +224,9 @@ async function processOrganizationEntities(
     }
 
     return { processed };
-  } catch (error) {
+
+  } finally {
     await writer.close();
-    throw error;
   }
 }
 
@@ -192,7 +236,6 @@ async function processOrganizationEntities(
 
 async function acquireLifecycleLock(orgRef) {
   const token = randomUUID();
-  const now = Date.now();
 
   return db.runTransaction(async (transaction) => {
     const snap = await transaction.get(orgRef);
@@ -205,24 +248,27 @@ async function acquireLifecycleLock(orgRef) {
       return null;
     }
 
-    const previousLock = org.lifecycleLockAt
-      ? new Date(org.lifecycleLockAt).getTime()
-      : 0;
+    const previousLock = parseTime(org.lifecycleLockAt);
 
     if (
       org.lifecycleLockToken &&
-      now - previousLock < PROCESSING_TIMEOUT_MS
+      Date.now() - previousLock < PROCESSING_TIMEOUT_MS
     ) {
       return null;
     }
 
+    const operationId =
+      org.lifecycleOperationId || randomUUID();
+
     transaction.update(orgRef, {
+      lifecycleOperationId: operationId,
       lifecycleLockToken: token,
       lifecycleLockAt: nowISO(),
     });
 
     return {
       token,
+      operationId,
       status: org.status,
       organization: org,
     };
@@ -230,7 +276,7 @@ async function acquireLifecycleLock(orgRef) {
 }
 
 // --------------------------------------------------
-// Lifecycle worker
+// Lifecycle execution
 // --------------------------------------------------
 
 async function executeLifecycle(organizationId) {
@@ -249,16 +295,17 @@ async function executeLifecycle(organizationId) {
 
   const org = lock.organization;
 
+  let result;
+
   try {
-    const result = await processOrganizationEntities(
+    result = await processOrganizationEntities(
       organizationId,
-      action
+      action,
+      lock.operationId
     );
 
     const finalStatus =
-      action === "deactivate"
-        ? "inactive"
-        : "active";
+      action === "deactivate" ? "inactive" : "active";
 
     const completedAt = nowISO();
 
@@ -272,6 +319,7 @@ async function executeLifecycle(organizationId) {
 
         if (
           current.lifecycleLockToken !== lock.token ||
+          current.lifecycleOperationId !== lock.operationId ||
           current.status !== lock.status
         ) {
           return false;
@@ -284,6 +332,7 @@ async function executeLifecycle(organizationId) {
           lifecycleError: null,
           lifecycleLockToken: null,
           lifecycleLockAt: null,
+          lifecycleFailedAt: null,
           lifecycleRecoveryAttempts: 0,
         };
 
@@ -300,47 +349,16 @@ async function executeLifecycle(organizationId) {
       }
     );
 
-    if (!finalized) return;
+    if (!finalized) {
+      console.warn(
+        `Lifecycle finalization skipped for ${organizationId}`
+      );
+      return;
+    }
 
-    await notifyOrganization(org, organizationId, {
-      type:
-        action === "deactivate"
-          ? "church_deactivated"
-          : "church_reinstated",
-
-      title:
-        action === "deactivate"
-          ? "Church Account Deactivated"
-          : "Church Account Reinstated",
-
-      message:
-        action === "deactivate"
-          ? `${org.name} has been deactivated.`
-          : `${org.name} has been reinstated and is active again.`,
-    });
-
-    await recordActivity({
-      type:
-        action === "deactivate"
-          ? "org_deactivated"
-          : "org_reinstated",
-
-      orgId: organizationId,
-      orgName: org.name,
-
-      message:
-        action === "deactivate"
-          ? `${org.name} deactivation completed`
-          : `${org.name} reinstatement completed`,
-    });
-
-    console.log(
-      `Organization ${organizationId}: ${action} completed`,
-      result
-    );
   } catch (error) {
     console.error(
-      `Lifecycle processing failed: ${organizationId}`,
+      `Lifecycle processing failed for ${organizationId}:`,
       error
     );
 
@@ -351,7 +369,10 @@ async function executeLifecycle(organizationId) {
 
       const current = snap.data();
 
-      if (current.lifecycleLockToken !== lock.token) {
+      if (
+        current.lifecycleLockToken !== lock.token ||
+        current.lifecycleOperationId !== lock.operationId
+      ) {
         return;
       }
 
@@ -367,10 +388,45 @@ async function executeLifecycle(organizationId) {
 
     throw error;
   }
+
+  // Notifications must not invalidate completed processing.
+
+  await safelyNotify(org, organizationId, {
+    type:
+      action === "deactivate"
+        ? "church_deactivated"
+        : "church_reinstated",
+    title:
+      action === "deactivate"
+        ? "Church Account Deactivated"
+        : "Church Account Reinstated",
+    message:
+      action === "deactivate"
+        ? `${org.name} has been deactivated.`
+        : `${org.name} has been reinstated and is active again.`,
+  });
+
+  await safelyRecordActivity({
+    type:
+      action === "deactivate"
+        ? "org_deactivated"
+        : "org_reinstated",
+    orgId: organizationId,
+    orgName: org.name,
+    message:
+      action === "deactivate"
+        ? `${org.name} deactivation completed`
+        : `${org.name} reinstatement completed`,
+  });
+
+  console.log(
+    `Organization ${organizationId}: ${action} completed`,
+    result
+  );
 }
 
 // --------------------------------------------------
-// Firestore background trigger
+// Firestore worker
 // --------------------------------------------------
 
 exports.organizationLifecycleWorker = onDocumentUpdated(
@@ -390,16 +446,13 @@ exports.organizationLifecycleWorker = onDocumentUpdated(
 );
 
 // --------------------------------------------------
-// Recovery scheduler
+// Scheduled recovery
 // --------------------------------------------------
 
 exports.organizationLifecycleRecovery = onSchedule(
   "every 15 minutes",
   async () => {
-    for (const status of [
-      "deactivating",
-      "reinstating",
-    ]) {
+    for (const status of ["deactivating", "reinstating"]) {
       const snap = await db
         .collection("organizations")
         .where("status", "==", status)
@@ -408,8 +461,7 @@ exports.organizationLifecycleRecovery = onSchedule(
       for (const doc of snap.docs) {
         const org = doc.data();
 
-        const attempts =
-          org.lifecycleRecoveryAttempts || 0;
+        const attempts = org.lifecycleRecoveryAttempts || 0;
 
         if (attempts >= MAX_RECOVERY_ATTEMPTS) {
           console.error(
@@ -418,13 +470,12 @@ exports.organizationLifecycleRecovery = onSchedule(
           continue;
         }
 
-        const requestedAt = org.lifecycleRequestedAt
-          ? new Date(org.lifecycleRequestedAt).getTime()
-          : 0;
+        const referenceTime =
+          parseTime(org.lifecycleFailedAt) ||
+          parseTime(org.lifecycleRequestedAt);
 
         if (
-          Date.now() - requestedAt <
-          PROCESSING_TIMEOUT_MS
+          Date.now() - referenceTime < RECOVERY_DELAY_MS
         ) {
           continue;
         }
@@ -433,7 +484,7 @@ exports.organizationLifecycleRecovery = onSchedule(
           await executeLifecycle(doc.id);
         } catch (error) {
           console.error(
-            `Recovery failed for ${doc.id}`,
+            `Recovery failed for ${doc.id}:`,
             error
           );
         }
@@ -446,161 +497,171 @@ exports.organizationLifecycleRecovery = onSchedule(
 // Deactivate organization
 // --------------------------------------------------
 
-exports.deactivateOrganization = onCall(
-  async (request) => {
-    await requireSuperAdmin(request);
+exports.deactivateOrganization = onCall(async (request) => {
+  await requireSuperAdmin(request);
 
-    const { organizationId, reason } =
-      request.data || {};
+  const { organizationId, reason } = request.data || {};
 
-    if (!organizationId) {
-      throw new HttpsError(
-        "invalid-argument",
-        "Missing organizationId"
-      );
-    }
-
-    if (
-      typeof reason !== "string" ||
-      !reason.trim()
-    ) {
-      throw new HttpsError(
-        "invalid-argument",
-        "A reason is required"
-      );
-    }
-
-    const orgRef = db
-      .collection("organizations")
-      .doc(organizationId);
-
-    const now = nowISO();
-
-    let org;
-
-    await db.runTransaction(async (transaction) => {
-      const snap = await transaction.get(orgRef);
-
-      if (!snap.exists) {
-        throw new HttpsError(
-          "not-found",
-          "Organization not found"
-        );
-      }
-
-      org = snap.data();
-
-      if (org.status !== "active") {
-        throw new HttpsError(
-          "failed-precondition",
-          "Organization is not active"
-        );
-      }
-
-      transaction.update(orgRef, {
-        status: "deactivating",
-        deactivatedAt: now,
-        deactivationReason: reason.trim(),
-        statusBeforeDeactivation: "active",
-        lifecycleRequestedAt: now,
-        lifecycleError: null,
-        lifecycleRecoveryAttempts: 0,
-        lifecycleLockToken: null,
-        lifecycleLockAt: null,
-      });
-    });
-
-    await notifyOrganization(org, organizationId, {
-      type: "church_deactivation_started",
-      title: "Church Deactivation Started",
-      message: `${org.name} is being deactivated. Reason: ${reason.trim()}`,
-    });
-
-    await recordActivity({
-      type: "org_deactivation_started",
-      orgId: organizationId,
-      orgName: org.name,
-      message: `${org.name} deactivation started`,
-    });
-
-    return {
-      success: true,
-      status: "deactivating",
-    };
+  if (
+    typeof organizationId !== "string" ||
+    !organizationId.trim()
+  ) {
+    throw new HttpsError(
+      "invalid-argument",
+      "Missing organizationId"
+    );
   }
-);
+
+  if (
+    typeof reason !== "string" ||
+    !reason.trim()
+  ) {
+    throw new HttpsError(
+      "invalid-argument",
+      "A reason is required"
+    );
+  }
+
+  const orgRef = db
+    .collection("organizations")
+    .doc(organizationId);
+
+  const now = nowISO();
+  const operationId = randomUUID();
+
+  let org;
+
+  await db.runTransaction(async (transaction) => {
+    const snap = await transaction.get(orgRef);
+
+    if (!snap.exists) {
+      throw new HttpsError(
+        "not-found",
+        "Organization not found"
+      );
+    }
+
+    org = snap.data();
+
+    if (org.status !== "active") {
+      throw new HttpsError(
+        "failed-precondition",
+        "Organization is not active"
+      );
+    }
+
+    transaction.update(orgRef, {
+      status: "deactivating",
+      deactivatedAt: now,
+      deactivationReason: reason.trim(),
+      statusBeforeDeactivation: "active",
+      lifecycleOperationId: operationId,
+      lifecycleRequestedAt: now,
+      lifecycleError: null,
+      lifecycleFailedAt: null,
+      lifecycleRecoveryAttempts: 0,
+      lifecycleLockToken: null,
+      lifecycleLockAt: null,
+    });
+  });
+
+  await safelyNotify(org, organizationId, {
+    type: "church_deactivation_started",
+    title: "Church Deactivation Started",
+    message:
+      `${org.name} is being deactivated. Reason: ${reason.trim()}`,
+  });
+
+  await safelyRecordActivity({
+    type: "org_deactivation_started",
+    orgId: organizationId,
+    orgName: org.name,
+    message: `${org.name} deactivation started`,
+  });
+
+  return {
+    success: true,
+    status: "deactivating",
+    operationId,
+  };
+});
 
 // --------------------------------------------------
 // Reinstate organization
 // --------------------------------------------------
 
-exports.reinstateOrganization = onCall(
-  async (request) => {
-    await requireSuperAdmin(request);
+exports.reinstateOrganization = onCall(async (request) => {
+  await requireSuperAdmin(request);
 
-    const { organizationId } =
-      request.data || {};
+  const { organizationId } = request.data || {};
 
-    if (!organizationId) {
+  if (
+    typeof organizationId !== "string" ||
+    !organizationId.trim()
+  ) {
+    throw new HttpsError(
+      "invalid-argument",
+      "Missing organizationId"
+    );
+  }
+
+  const orgRef = db
+    .collection("organizations")
+    .doc(organizationId);
+
+  const now = nowISO();
+  const operationId = randomUUID();
+
+  let org;
+
+  await db.runTransaction(async (transaction) => {
+    const snap = await transaction.get(orgRef);
+
+    if (!snap.exists) {
       throw new HttpsError(
-        "invalid-argument",
-        "Missing organizationId"
+        "not-found",
+        "Organization not found"
       );
     }
 
-    const orgRef = db
-      .collection("organizations")
-      .doc(organizationId);
+    org = snap.data();
 
-    const now = nowISO();
+    if (org.status !== "inactive") {
+      throw new HttpsError(
+        "failed-precondition",
+        "Organization is not inactive"
+      );
+    }
 
-    let org;
-
-    await db.runTransaction(async (transaction) => {
-      const snap = await transaction.get(orgRef);
-
-      if (!snap.exists) {
-        throw new HttpsError(
-          "not-found",
-          "Organization not found"
-        );
-      }
-
-      org = snap.data();
-
-      if (org.status !== "inactive") {
-        throw new HttpsError(
-          "failed-precondition",
-          "Organization is not inactive"
-        );
-      }
-
-      transaction.update(orgRef, {
-        status: "reinstating",
-        lifecycleRequestedAt: now,
-        lifecycleError: null,
-        lifecycleRecoveryAttempts: 0,
-        lifecycleLockToken: null,
-        lifecycleLockAt: null,
-      });
-    });
-
-    await notifyOrganization(org, organizationId, {
-      type: "church_reinstatement_started",
-      title: "Church Reinstatement Started",
-      message: `${org.name} is being reinstated. Access will be restored when processing finishes.`,
-    });
-
-    await recordActivity({
-      type: "org_reinstatement_started",
-      orgId: organizationId,
-      orgName: org.name,
-      message: `${org.name} reinstatement started`,
-    });
-
-    return {
-      success: true,
+    transaction.update(orgRef, {
       status: "reinstating",
-    };
-  }
-);
+      lifecycleOperationId: operationId,
+      lifecycleRequestedAt: now,
+      lifecycleError: null,
+      lifecycleFailedAt: null,
+      lifecycleRecoveryAttempts: 0,
+      lifecycleLockToken: null,
+      lifecycleLockAt: null,
+    });
+  });
+
+  await safelyNotify(org, organizationId, {
+    type: "church_reinstatement_started",
+    title: "Church Reinstatement Started",
+    message:
+      `${org.name} is being reinstated. Access will be restored when processing finishes.`,
+  });
+
+  await safelyRecordActivity({
+    type: "org_reinstatement_started",
+    orgId: organizationId,
+    orgName: org.name,
+    message: `${org.name} reinstatement started`,
+  });
+
+  return {
+    success: true,
+    status: "reinstating",
+    operationId,
+  };
+});
