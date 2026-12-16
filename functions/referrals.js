@@ -289,60 +289,53 @@ referrerType =
     );
   }
 
-  const existingReferral =
-    await db.collection("referrals")
-      .where(
-        "refereeOrgId",
-        "==",
-        refereeOrgId
-      )
-      .limit(1)
-      .get();
+ // One referral document per referred organization.
+// A deterministic ID prevents concurrent duplicate creation.
+const ref = db.collection("referrals").doc(refereeOrgId);
 
-  if (!existingReferral.empty) {
-
+try {
+  await ref.create({
+    referrerOrgId,
+    referrerEntityId,
+    referrerType,
+    referrerMemberId,
+    refereeOrgId,
+    referralCode: normalizedCode,
+    status: "pending",
+    createdAt: new Date().toISOString(),
+  });
+} catch (error) {
+  if (
+    error.code === 6 ||
+    error.code === "already-exists"
+  ) {
     throw new HttpsError(
       "already-exists",
       "A referral already exists for this organization"
     );
-
   }
 
-  const ref =
-    db.collection("referrals").doc();
+  throw error;
+}
 
-  await ref.set({
-   referrerOrgId,
-referrerEntityId,
-referrerType,
-referrerMemberId,
-refereeOrgId,
-
-    referralCode:
-      normalizedCode,
-
-    status: "pending",
-
-    createdAt:
-      new Date().toISOString(),
-  });
-
-  return {
-    success: true,
-    referralId: ref.id,
-  };
+return {
+  success: true,
+  referralId: ref.id,
+};
 }
 
 exports.trackReferral = onCall(async (request) => {
+  if (!request.auth?.uid) {
+    throw new HttpsError(
+      "unauthenticated",
+      "Authentication required to track referrals"
+    );
+  }
 
   return await createReferral({
-    refereeOrgId:
-      request.data?.refereeOrgId,
-
-    referralCode:
-      request.data?.referralCode,
+    refereeOrgId: request.data?.refereeOrgId,
+    referralCode: request.data?.referralCode,
   });
-
 });
 
 
@@ -475,45 +468,69 @@ async function awardMemberPoints({
   reason,
   relatedId,
 }) {
+  if (!organizationId || !entityId || !memberId) {
+    throw new Error("Missing member identification");
+  }
 
-  const memberRef =
-    db
-      .collection("organizations")
-      .doc(organizationId)
-      .collection("entities")
-      .doc(entityId)
-      .collection("members")
-      .doc(memberId);
+  if (!Number.isSafeInteger(amount) || amount <= 0) {
+    throw new Error("Reward amount must be a positive integer");
+  }
 
-  await db.runTransaction(async (tx) => {
+  if (reason === "referral" && !relatedId) {
+    throw new Error("Referral reward requires a referral ID");
+  }
 
+  const memberRef = db
+    .collection("organizations")
+    .doc(organizationId)
+    .collection("entities")
+    .doc(entityId)
+    .collection("members")
+    .doc(memberId);
+
+  const ledgerRef =
+    reason === "referral"
+      ? memberRef
+          .collection("rewardLedger")
+          .doc(`referral_${relatedId}`)
+      : memberRef
+          .collection("rewardLedger")
+          .doc();
+
+  return await db.runTransaction(async (tx) => {
+    // Check whether this referral has already awarded points.
+    const existingReward = await tx.get(ledgerRef);
+
+    if (existingReward.exists) {
+      return {
+        success: true,
+        alreadyAwarded: true,
+        ledgerId: ledgerRef.id,
+      };
+    }
+
+    // Credit points and record the award atomically.
     tx.update(memberRef, {
-      rewardPoints:
-        FieldValue.increment(amount),
+      rewardPoints: FieldValue.increment(amount),
     });
 
-    tx.set(
-      memberRef
-        .collection("rewardLedger")
-        .doc(),
-     {
-  amount,
-  rewardType: "points",
-  reason,
-  relatedId:
-    relatedId || null,
+    tx.create(ledgerRef, {
+      amount,
+      rewardType: "points",
+      reason,
+      relatedId: relatedId || null,
+      redemptionStatus: null,
+      redemptionRequestedAt: null,
+      createdAt: new Date().toISOString(),
+    });
 
-  redemptionStatus: null,
-  redemptionRequestedAt: null,
-
-  createdAt:
-    new Date().toISOString(),
-}
-    );
-
+    return {
+      success: true,
+      alreadyAwarded: false,
+      ledgerId: ledgerRef.id,
+    };
   });
 }
-
 async function getReferralRewardsConfig() {
 
   const snap = await db
@@ -540,13 +557,28 @@ async function getReferralRewardsConfig() {
 exports.onSubscriptionActivated = onDocumentUpdated(
   "organizations/{organizationId}/subscription/current",
   async (event) => {
-    const before = event.data.before.data();
-    const after = event.data.after.data();
-    if (!before || !after) return;
-    if (before.status === "active" || after.status !== "active") return;
+    const before = event.data?.before?.data();
+    const after = event.data?.after?.data();
 
-    const { organizationId } = event.params;
-    await markReferralQualified(organizationId);
+    if (!before || !after) return;
+
+    if (
+      before.status === "active" ||
+      after.status !== "active"
+    ) {
+      return;
+    }
+
+    // Financial safety:
+    // Do not award referral benefits based solely on
+    // subscription activation.
+    //
+    // Referral rewards will be processed only after
+    // verified payment qualification is implemented.
+    console.log(
+      "Referral reward deferred pending payment verification:",
+      event.params.organizationId
+    );
   }
 );
 
@@ -678,56 +710,25 @@ await db.collection("organizations").doc(referral.referrerOrgId)
   });
 }
 
-exports.processPendingRewards = onCall(
-  async () => {
-
-    const pendingSnap =
-      await db.collection("referrals")
-        .where(
-          "status",
-          "==",
-          "pending_reward"
-        )
-        .get();
-
-    for (const referralDoc of pendingSnap.docs) {
-
-   const referral =
-  referralDoc.data();
-
-if (referral.rewardedAt) {
-  continue;
-}
-
-      await awardTokens({
-        organizationId:
-          referral.referrerOrgId,
-
-        amount:
-        0,
-
-        reason:
-          "referral",
-
-        relatedId:
-          referralDoc.id,
-      });
-
-      await referralDoc.ref.update({
-        status: "rewarded",
-
-        rewardedAt:
-          new Date().toISOString(),
-      });
-
-    }
-
-    return {
-      processed:
-        pendingSnap.size,
-    };
+exports.processPendingRewards = onCall(async (request) => {
+  if (!request.auth?.uid) {
+    throw new HttpsError(
+      "unauthenticated",
+      "Authentication required"
+    );
   }
-);
+
+  // Financial safety:
+  // Reward processing is temporarily disabled until
+  // verified Paystack payments are implemented.
+  //
+  // Do not mark referrals as rewarded or modify balances.
+
+  throw new HttpsError(
+    "failed-precondition",
+    "Referral reward processing is unavailable until payment verification is enabled"
+  );
+});
 
 
 module.exports.ensureReferralCode =

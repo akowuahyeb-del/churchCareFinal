@@ -39,23 +39,64 @@ async function grantEntitlement({
     throw new HttpsError("invalid-argument", `Unknown entitlement type: ${type}`);
   }
 
-  const ref = db
-    .collection("organizations").doc(organizationId)
-    .collection("entitlements").doc();
+  const entitlementsRef = db
+  .collection("organizations")
+  .doc(organizationId)
+  .collection("entitlements");
 
-  await ref.set({
-    type,
-    value,
-    source,
-    sourceId: sourceId || null,
-    grantedBy: grantedBy || "system",
-    note,
-    active: true,
-    expiresAt,
-    createdAt: new Date().toISOString(),
-  });
+// Use a predictable ID for referral rewards.
+// Other entitlement types retain their existing behavior.
+if (source === "referral" && !sourceId) {
+  throw new HttpsError(
+    "invalid-argument",
+    "Referral entitlement requires a sourceId"
+  );
+}
 
-  return ref.id;
+const ref =
+  source === "referral"
+    ? entitlementsRef.doc(`referral_${sourceId}_${type}`)
+    : entitlementsRef.doc();
+
+const entitlementData = {
+  type,
+  value,
+  source,
+  sourceId: sourceId || null,
+  grantedBy: grantedBy || "system",
+  note,
+  active: true,
+  expiresAt,
+  createdAt: new Date().toISOString(),
+};
+
+if (source === "referral") {
+  try {
+    // Create only if the referral entitlement does not exist.
+    await ref.create(entitlementData);
+  } catch (error) {
+    // Firestore ALREADY_EXISTS: another execution created it.
+    if (error.code === 6 || error.code === "already-exists") {
+      const existing = await ref.get();
+
+      if (
+        existing.exists &&
+        existing.data().source === source &&
+        existing.data().sourceId === sourceId &&
+        existing.data().type === type
+      ) {
+        return ref.id;
+      }
+    }
+
+    throw error;
+  }
+} else {
+  await ref.set(entitlementData);
+}
+
+return ref.id;
+
 }
 
 async function revokeEntitlement(organizationId, entitlementId, revokedBy) {
