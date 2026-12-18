@@ -1,5 +1,10 @@
 const admin = require("firebase-admin");
 admin.initializeApp();
+const paystack = require("./paystack");
+
+exports.initPaystackCheckout =
+  paystack.initPaystackCheckout;
+
 
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { getFirestore } = require("firebase-admin/firestore");

@@ -68,7 +68,11 @@ export default function SubscriptionScreen({ route }) {
     try {
       const functions = getFunctions(app);
       const initCheckout = httpsCallable(functions, "initPaystackCheckout");
-      const result = await initCheckout({ organizationId, planId: targetPlanId });
+      const result = await initCheckout({
+  organizationId,
+  entityId,
+  planId: targetPlanId,
+});
 
       const url = result.data?.authorization_url;
       if (url) {
