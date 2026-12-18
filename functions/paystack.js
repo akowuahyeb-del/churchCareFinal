@@ -362,7 +362,8 @@ if (
   existingPaymentReference &&
   existingPaymentReference !== reference &&
   existingPlanId &&
-  existingPlanId !== payment.planId
+  existingPlanId !== payment.planId &&
+  subscription.status === "active"
 ) {
 
   tx.update(paymentRef, {
@@ -373,12 +374,14 @@ if (
     paystackTransactionId: String(transaction.id),
   });
 
-  return {
-    success: true,
-    verified: true,
-    subscriptionActivated: false,
-    reconciliationRequired: true,
-  };
+ return {
+  success: true,
+  verified: true,
+  subscriptionActivated: false,
+  reconciliationRequired: true,
+  paymentReference: reference,
+  reason: "conflicting_subscription_plan",
+};
 }
     const now = new Date();
 
@@ -751,7 +754,12 @@ await paymentRef.set(
 
 res.status(200).json({
   success: true,
-  alreadyApplied: result.alreadyApplied === true,
+  subscriptionActivated:
+    result.subscriptionActivated === true,
+  alreadyApplied:
+    result.alreadyApplied === true,
+  reconciliationRequired:
+    result.reconciliationRequired === true,
 });
 
 } catch (error) {
