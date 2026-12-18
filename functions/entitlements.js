@@ -5,6 +5,28 @@ const { getApps, initializeApp } = require("firebase-admin/app");
 if (!getApps().length) initializeApp();
 const db = getFirestore();
 
+
+// --------------------------------------------------
+// SUPER ADMIN AUTHORIZATION
+// --------------------------------------------------
+
+function requireSuperAdmin(request) {
+
+  if (!request.auth?.uid) {
+    throw new HttpsError(
+      "unauthenticated",
+      "Authentication required"
+    );
+  }
+
+  if (request.auth.token?.role !== "super_admin") {
+    throw new HttpsError(
+      "permission-denied",
+      "Super Admin access required"
+    );
+  }
+
+}
 // ---------------------------------------------------------------------
 // ENTITLEMENTS ENGINE
 //
@@ -38,6 +60,64 @@ async function grantEntitlement({
   if (!ENTITLEMENT_TYPES.includes(type)) {
     throw new HttpsError("invalid-argument", `Unknown entitlement type: ${type}`);
   }
+// --------------------------------------------------
+// ENTITLEMENT VALUE VALIDATION
+// --------------------------------------------------
+
+if (!organizationId || typeof organizationId !== "string") {
+  throw new HttpsError(
+    "invalid-argument",
+    "Valid organizationId required"
+  );
+}
+
+if (type === "feature_unlock") {
+
+  if (
+    typeof value !== "string" ||
+    !value.trim()
+  ) {
+    throw new HttpsError(
+      "invalid-argument",
+      "Valid feature identifier required"
+    );
+  }
+
+} else if (type !== "subscription_protection") {
+
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value <= 0
+  ) {
+    throw new HttpsError(
+      "invalid-argument",
+      "Entitlement value must be a positive number"
+    );
+  }
+
+  if (type === "discount_percent" && value > 100) {
+    throw new HttpsError(
+      "invalid-argument",
+      "Discount cannot exceed 100%"
+    );
+  }
+
+  if (
+    [
+      "extra_members",
+      "extra_admins",
+      "free_months"
+    ].includes(type) &&
+    !Number.isSafeInteger(value)
+  ) {
+    throw new HttpsError(
+      "invalid-argument",
+      "Entitlement value must be a whole number"
+    );
+  }
+
+}
 
   const entitlementsRef = db
   .collection("organizations")
@@ -178,16 +258,24 @@ async function getEffectiveLimits(organizationId) {
 // CALLABLE: manual grant (Super Admin console use — e.g. pilot church
 // access, conference demo accounts)
 // ---------------------------------------------------------------------
-
 exports.grantManualEntitlement = onCall(async (request) => {
-  if (!request.auth?.uid) {
-    throw new HttpsError("unauthenticated", "Authentication required");
-  }
-  // TODO: once admin custom claims exist, gate this to super_admin only.
 
-  const { organizationId, type, value, expiresAt, note } = request.data || {};
+  // Only Super Admin can grant manual entitlements
+  requireSuperAdmin(request);
+
+  const {
+    organizationId,
+    type,
+    value,
+    expiresAt,
+    note
+  } = request.data || {};
+
   if (!organizationId || !type) {
-    throw new HttpsError("invalid-argument", "Missing organizationId or type");
+    throw new HttpsError(
+      "invalid-argument",
+      "Missing organizationId or type"
+    );
   }
 
   const entitlementId = await grantEntitlement({
@@ -200,13 +288,54 @@ exports.grantManualEntitlement = onCall(async (request) => {
     note: note || "",
   });
 
-  return { success: true, entitlementId };
-});
+  return {
+    success: true,
+    entitlementId
+  };
 
+});
 exports.getOrganizationEffectiveLimits = onCall(async (request) => {
+
+  if (!request.auth?.uid) {
+    throw new HttpsError(
+      "unauthenticated",
+      "Authentication required"
+    );
+  }
+
   const { organizationId } = request.data || {};
-  if (!organizationId) throw new HttpsError("invalid-argument", "Missing organizationId");
+
+  if (
+    typeof organizationId !== "string" ||
+    !organizationId.trim()
+  ) {
+    throw new HttpsError(
+      "invalid-argument",
+      "Valid organizationId required"
+    );
+  }
+
+  // Super Admin has platform-wide access.
+  if (request.auth.token?.role !== "super_admin") {
+
+    const userSnap = await db
+      .collection("users")
+      .doc(request.auth.uid)
+      .get();
+
+    if (
+      !userSnap.exists ||
+      userSnap.data()?.organizationId !== organizationId
+    ) {
+      throw new HttpsError(
+        "permission-denied",
+        "You cannot access this organization's limits"
+      );
+    }
+  }
+
   return await getEffectiveLimits(organizationId);
+
 });
 
 module.exports.grantEntitlement = grantEntitlement;
