@@ -1,4 +1,5 @@
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
+const { onSchedule } = require("firebase-functions/v2/scheduler");
 const {
   onDocumentUpdated,
   onDocumentCreated,
@@ -582,132 +583,191 @@ exports.onSubscriptionActivated = onDocumentUpdated(
   }
 );
 
-async function markReferralQualified(refereeOrgId) {
-  const pendingSnap = await db.collection("referrals")
-    .where("refereeOrgId", "==", refereeOrgId)
-    .where("status", "==", "pending")
-    .limit(1).get();
+async function markReferralQualified(refereeOrgId, paymentReference) {
+  if (
+    typeof refereeOrgId !== "string" ||
+    !refereeOrgId.trim() ||
+    typeof paymentReference !== "string" ||
+    !paymentReference.trim()
+  ) {
+    throw new Error("Organization and payment reference required");
+  }
 
-  if (pendingSnap.empty) return;
+  const paymentRef = db
+    .collection("paystackPayments")
+    .doc(paymentReference);
 
-  const referralDoc = pendingSnap.docs[0];
+  const referralRef = db
+    .collection("referrals")
+    .doc(refereeOrgId);
 
-const freshReferralSnap =
-  await referralDoc.ref.get();
+  // Claim qualification atomically.
+  const claim = await db.runTransaction(async (tx) => {
+    const [paymentSnap, referralSnap] = await Promise.all([
+      tx.get(paymentRef),
+      tx.get(referralRef),
+    ]);
 
-const referral =
-  freshReferralSnap.data();
+    if (!paymentSnap.exists) {
+      throw new Error("Payment not found");
+    }
 
-if (
-  !referral ||
-  referral.rewardedAt
-) {
-  return;
-}
+    const payment = paymentSnap.data();
 
-const now = new Date().toISOString();
-await referralDoc.ref.update({
-  status: "qualified",
-  qualifiedAt: now,
-});
+    if (
+      payment.status !== "applied" ||
+      payment.organizationId !== refereeOrgId ||
+      payment.environment !== "test" ||
+      !payment.paystackTransactionId
+    ) {
+      throw new Error("Verified applied payment required");
+    }
 
-const subscriptionSnap =
-  await db
-    .collection("organizations")
-    .doc(refereeOrgId)
-    .collection("subscription")
-    .doc("current")
-    .get();
+    if (!referralSnap.exists) {
+      return { eligible: false };
+    }
 
-const subscription =
-  subscriptionSnap.data() || {};
+    const referral = referralSnap.data();
 
-const rewardsConfig =
-  await getReferralRewardsConfig();
+    if (referral.status === "rewarded" || referral.rewardedAt) {
+      return { eligible: false, alreadyRewarded: true };
+    }
 
-if (!rewardsConfig.active) {
+    if (
+      referral.status !== "pending" &&
+      referral.status !== "qualified"
+    ) {
+      return { eligible: false };
+    }
 
-  await referralDoc.ref.update({
-    status: "qualified",
-    rewardsDisabled: true,
+    if (
+      referral.qualifyingPaymentReference &&
+      referral.qualifyingPaymentReference !== paymentReference
+    ) {
+      throw new Error("Referral already linked to another payment");
+    }
+
+    if (referral.referrerOrgId === refereeOrgId) {
+      throw new Error("Self-referral prohibited");
+    }
+
+    tx.update(referralRef, {
+      status: "qualified",
+      qualifyingPaymentReference: paymentReference,
+      qualifiedAt:
+        referral.qualifiedAt || new Date().toISOString(),
+    });
+
+    return {
+      eligible: true,
+      referral,
+    };
   });
 
-  return;
-}
+  if (!claim.eligible) {
+    return {
+      success: true,
+      rewarded: false,
+      alreadyRewarded: claim.alreadyRewarded === true,
+    };
+  }
 
-const churchDiscountPercent =
-  rewardsConfig.churchReferralDiscountPercent || 0;
+  const config = await getReferralRewardsConfig();
 
-const memberPoints =
-  rewardsConfig.memberReferralPoints || 0;
+  if (!config.active) {
+    await referralRef.update({
+      rewardsDisabled: true,
+    });
 
+    return {
+      success: true,
+      rewarded: false,
+      rewardsDisabled: true,
+    };
+  }
 
- if (churchDiscountPercent > 0) {
+  const referral = claim.referral;
 
-  await grantEntitlement({
-    organizationId:
-      referral.referrerOrgId,
+  const discount = Number(
+    config.churchReferralDiscountPercent || 0
+  );
 
-    type:
-      "discount_percent",
+  const memberPoints = Number(
+    config.memberReferralPoints || 0
+  );
 
-    value:
-      churchDiscountPercent,
+  if (
+    !Number.isFinite(discount) ||
+    discount < 0 ||
+    discount > 100 ||
+    !Number.isSafeInteger(memberPoints) ||
+    memberPoints < 0
+  ) {
+    throw new Error("Invalid referral reward configuration");
+  }
 
-    source:
-      "referral",
+  // Deterministic entitlement IDs prevent duplicate grants.
+  if (discount > 0) {
+    await grantEntitlement({
+      organizationId: referral.referrerOrgId,
+      type: "discount_percent",
+      value: discount,
+      source: "referral",
+      sourceId: referralRef.id,
+      grantedBy: "system",
+      note: "Verified subscription referral reward",
+    });
+  }
 
-    sourceId:
-      referralDoc.id,
+  // Deterministic ledger IDs prevent duplicate member points.
+  if (
+    referral.referrerType === "member" &&
+    referral.referrerEntityId &&
+    referral.referrerMemberId &&
+    memberPoints > 0
+  ) {
+    await awardMemberPoints({
+      organizationId: referral.referrerOrgId,
+      entityId: referral.referrerEntityId,
+      memberId: referral.referrerMemberId,
+      amount: memberPoints,
+      reason: "referral",
+      relatedId: referralRef.id,
+    });
+  }
 
-    grantedBy:
-      "system",
+  const now = new Date().toISOString();
 
-    note:
-      "Referral reward",
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(referralRef);
+
+    if (!snap.exists) {
+      throw new Error("Referral disappeared during processing");
+    }
+
+    if (snap.data().status === "rewarded") {
+      return;
+    }
+
+    if (
+      snap.data().qualifyingPaymentReference !== paymentReference
+    ) {
+      throw new Error("Referral payment reference mismatch");
+    }
+
+    tx.update(referralRef, {
+      status: "rewarded",
+      rewardedAt: now,
+      qualifyingPaymentReference: paymentReference,
+    });
   });
 
-}
-
-if (
-  referral.referrerType === "member" &&
-  referral.referrerMemberId &&
-  referral.referrerEntityId
-) {
-
-  await awardMemberPoints({
-    organizationId:
-      referral.referrerOrgId,
-
-    entityId:
-      referral.referrerEntityId,
-
-    memberId:
-      referral.referrerMemberId,
-
-    amount:
-  memberPoints,
-
-    reason:
-      "referral",
-
-    relatedId:
-      referralDoc.id,
-  });
-
-}
-
-  await referralDoc.ref.update({ status: "rewarded", rewardedAt: now });
-
-await db.collection("organizations").doc(referral.referrerOrgId)
-  .collection("notifications").add({
-    type: "referral_rewarded",
-    title: "🎉 Referral reward earned!",
-    message:
-      `A church you referred is now active. Referral rewards have been applied successfully.`,
-    read: false,
-    createdAt: now,
-  });
+  return {
+    success: true,
+    rewarded: true,
+    referralId: referralRef.id,
+    paymentReference,
+  };
 }
 
 exports.processPendingRewards = onCall(async (request) => {
@@ -730,6 +790,49 @@ exports.processPendingRewards = onCall(async (request) => {
   );
 });
 
+
+// --------------------------------------------------
+// VERIFIED REFERRAL REWARD RECOVERY
+// --------------------------------------------------
+
+exports.recoverQualifiedReferralRewards = onSchedule(
+  {
+    schedule: "every 15 minutes",
+    region: "us-central1",
+    timeZone: "Etc/UTC",
+  },
+  async () => {
+
+    const referralsSnap = await db
+      .collection("referrals")
+      .where("status", "==", "qualified")
+      .limit(100)
+      .get();
+
+    for (const referralDoc of referralsSnap.docs) {
+      const referral = referralDoc.data();
+
+      if (!referral.qualifyingPaymentReference) {
+        continue;
+      }
+
+      try {
+        await markReferralQualified(
+          referralDoc.id,
+          referral.qualifyingPaymentReference
+        );
+      } catch (error) {
+        console.error(
+          "Referral reward recovery failed",
+          {
+            referralId: referralDoc.id,
+            message: error.message,
+          }
+        );
+      }
+    }
+  }
+);
 
 module.exports.ensureReferralCode =
   exports.ensureReferralCode;

@@ -1,9 +1,16 @@
 const admin = require("firebase-admin");
 admin.initializeApp();
+
 const paystack = require("./paystack");
 
 exports.initPaystackCheckout =
   paystack.initPaystackCheckout;
+
+exports.verifyPaystackPayment =
+  paystack.verifyPaystackPayment;
+
+exports.paystackWebhook =
+  paystack.paystackWebhook;
 
 
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
