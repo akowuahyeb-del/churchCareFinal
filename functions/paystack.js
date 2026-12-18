@@ -2,10 +2,18 @@
 // Paystack payment initialization for ChurchCare.
 // Test environment only until payment verification is implemented.
 
-const { onCall, HttpsError } = require("firebase-functions/v2/https");
+const {
+  onCall,
+  onRequest,
+  HttpsError,
+} = require("firebase-functions/v2/https");
 const { defineSecret } = require("firebase-functions/params");
 const { getFirestore } = require("firebase-admin/firestore");
-const { randomUUID } = require("crypto");
+const {
+  randomUUID,
+  createHmac,
+  timingSafeEqual,
+} = require("crypto");
 
 const db = getFirestore();
 
@@ -265,6 +273,122 @@ const isSubmitter =
     }
   }
 );
+
+// --------------------------------------------------
+// SHARED SUBSCRIPTION ACTIVATION
+// --------------------------------------------------
+
+async function applyVerifiedPayment(reference, transaction) {
+
+  const paymentRef = db
+    .collection("paystackPayments")
+    .doc(reference);
+
+  return db.runTransaction(async (tx) => {
+
+    const paymentSnap = await tx.get(paymentRef);
+
+    if (!paymentSnap.exists) {
+      throw new Error("Payment record not found");
+    }
+
+    const payment = paymentSnap.data();
+
+    // Never apply the same payment twice.
+    if (payment.status === "applied") {
+      return {
+        success: true,
+        verified: true,
+        subscriptionActivated: true,
+        alreadyApplied: true,
+      };
+    }
+
+    if (
+      payment.status !== "pending" &&
+      payment.status !== "verified"
+    ) {
+      throw new Error(
+        "Payment is not eligible for activation"
+      );
+    }
+
+    // Validate the transaction against the stored
+    // server-generated payment record.
+    const validPayment =
+      transaction?.domain === payment.environment &&
+      transaction?.status === "success" &&
+      transaction?.reference === reference &&
+      transaction?.amount === payment.amount &&
+      transaction?.currency === payment.currency &&
+      transaction?.customer?.email?.toLowerCase() ===
+        payment.email?.toLowerCase() &&
+      transaction?.id != null;
+
+    if (!validPayment) {
+      throw new Error(
+        "Verified transaction does not match payment record"
+      );
+    }
+
+    const subscriptionRef = db
+      .collection("organizations")
+      .doc(payment.organizationId)
+      .collection("entities")
+      .doc(payment.entityId)
+      .collection("billing")
+      .doc("subscription");
+
+    const subscriptionSnap = await tx.get(subscriptionRef);
+
+    const subscription = subscriptionSnap.exists
+      ? subscriptionSnap.data()
+      : {};
+
+    const now = new Date();
+
+    const billingPeriod = calculateNextBillingPeriod(
+      subscription,
+      now
+    );
+
+    // Apply subscription and payment status atomically.
+    tx.set(
+      subscriptionRef,
+      {
+        planId: payment.planId,
+        status: "active",
+        currentPeriodStart: billingPeriod.currentPeriodStart,
+        currentPeriodEnd: billingPeriod.currentPeriodEnd,
+        cancelAtPeriodEnd: false,
+        paymentProvider: "paystack",
+        paymentReference: reference,
+        updatedAt: now.toISOString(),
+      },
+      { merge: true }
+    );
+
+    tx.update(paymentRef, {
+      status: "applied",
+      verifiedAt: now.toISOString(),
+      appliedAt: now.toISOString(),
+      paystackTransactionId: String(transaction.id),
+      paystackStatus: transaction.status,
+    });
+
+    return {
+      success: true,
+      verified: true,
+      subscriptionActivated: true,
+      alreadyApplied: false,
+      planId: payment.planId,
+      currentPeriodEnd: billingPeriod.currentPeriodEnd,
+    };
+
+  });
+
+}
+
 // --------------------------------------------------
 // PAYSTACK PAYMENT VERIFICATION
 // --------------------------------------------------
@@ -394,105 +518,195 @@ if (payment.status === "applied") {
       };
     }
 
-   return db.runTransaction(async (tx) => {
-  const latestSnap = await tx.get(paymentRef);
-
-  if (!latestSnap.exists) {
-    throw new HttpsError(
-      "not-found",
-      "Payment record no longer exists"
-    );
+return await applyVerifiedPayment(reference, transaction);
   }
+);
+// --------------------------------------------------
+// PAYSTACK WEBHOOK
+// --------------------------------------------------
+// Receives authenticated Paystack notifications.
+// Does not activate subscriptions directly.
+// Payment application will use the shared
+// verification and activation function.
+// --------------------------------------------------
 
-  const latest = latestSnap.data();
+exports.paystackWebhook = onRequest(
+  {
+    region: "us-central1",
+    secrets: [PAYSTACK_SECRET_KEY],
+    cors: false,
+  },
+  async (req, res) => {
 
-  // Prevent duplicate subscription activation.
-  if (latest.status === "applied") {
-    return {
-      success: true,
-      verified: true,
-      subscriptionActivated: true,
-      alreadyApplied: true,
-    };
-  }
+    if (req.method !== "POST") {
+      res.status(405).send("Method not allowed");
+      return;
+    }
 
-  if (
-    latest.status !== "pending" &&
-    latest.status !== "verified"
-  ) {
-    throw new HttpsError(
-      "failed-precondition",
-      "Payment is not eligible for activation"
-    );
-  }
+    try {
 
-  if (
-    latest.userId !== request.auth.uid ||
-    latest.amount !== payment.amount ||
-    latest.currency !== payment.currency ||
-    latest.organizationId !== payment.organizationId ||
-    latest.entityId !== payment.entityId ||
-    latest.planId !== payment.planId
-  ) {
-    throw new HttpsError(
-      "failed-precondition",
-      "Payment record changed during verification"
-    );
-  }
+      // --------------------------------------------------
+      // VERIFY PAYSTACK SIGNATURE
+      // --------------------------------------------------
 
-  const subscriptionRef = db
-    .collection("organizations")
-    .doc(latest.organizationId)
-    .collection("entities")
-    .doc(latest.entityId)
-    .collection("billing")
-    .doc("subscription");
+      const signature = req.headers["x-paystack-signature"];
 
-  const subscriptionSnap = await tx.get(subscriptionRef);
+      if (
+        typeof signature !== "string" ||
+        !/^[a-f0-9]{128}$/i.test(signature)
+      ) {
+        res.status(401).send("Invalid signature");
+        return;
+      }
 
-  const subscription = subscriptionSnap.exists
-    ? subscriptionSnap.data()
-    : {};
+      const rawBody = req.rawBody;
 
-  const now = new Date();
+      if (!Buffer.isBuffer(rawBody)) {
+        res.status(400).send("Missing request body");
+        return;
+      }
 
-  const billingPeriod = calculateNextBillingPeriod(
-    subscription,
-    now
-  );
+      const expectedSignature = createHmac(
+        "sha512",
+        PAYSTACK_SECRET_KEY.value()
+      )
+        .update(rawBody)
+        .digest("hex");
 
-  // Activate subscription and mark payment applied atomically.
-  tx.set(
-    subscriptionRef,
-    {
-      planId: latest.planId,
-      status: "active",
-      currentPeriodStart: billingPeriod.currentPeriodStart,
-      currentPeriodEnd: billingPeriod.currentPeriodEnd,
-      cancelAtPeriodEnd: false,
-      paymentProvider: "paystack",
-      paymentReference: reference,
-      updatedAt: now.toISOString(),
-    },
-    { merge: true }
-  );
+      const validSignature = timingSafeEqual(
+        Buffer.from(signature, "hex"),
+        Buffer.from(expectedSignature, "hex")
+      );
 
-  tx.update(paymentRef, {
-    status: "applied",
-    verifiedAt: now.toISOString(),
-    appliedAt: now.toISOString(),
-    paystackTransactionId: String(transaction.id),
-    paystackStatus: transaction.status,
-  });
+      if (!validSignature) {
+        res.status(401).send("Unauthorized");
+        return;
+      }
 
-  return {
-    success: true,
-    verified: true,
-    subscriptionActivated: true,
-    alreadyApplied: false,
-    planId: latest.planId,
-    currentPeriodEnd: billingPeriod.currentPeriodEnd,
-  };
+      // --------------------------------------------------
+      // READ VERIFIED WEBHOOK EVENT
+      // --------------------------------------------------
+
+      const event = JSON.parse(rawBody.toString("utf8"));
+
+      if (event.event !== "charge.success") {
+        res.status(200).send("Event ignored");
+        return;
+      }
+
+      const reference = event.data?.reference;
+
+      if (
+        typeof reference !== "string" ||
+        !/^CC-[a-f0-9-]{36}$/i.test(reference)
+      ) {
+        res.status(200).send("Unknown payment reference");
+        return;
+      }
+
+      // --------------------------------------------------
+      // FIND EXISTING CHURCHCARE PAYMENT
+      // --------------------------------------------------
+
+      const paymentRef = db
+        .collection("paystackPayments")
+        .doc(reference);
+
+      const paymentSnap = await paymentRef.get();
+
+      if (!paymentSnap.exists) {
+        console.warn(
+          "Paystack webhook: unknown payment",
+          reference
+        );
+
+        res.status(200).send("Payment not registered");
+        return;
+      }
+
+      const payment = paymentSnap.data();
+
+      if (payment.environment !== "test") {
+        res.status(200).send("Unsupported environment");
+        return;
+      }
+
+      if (payment.status === "applied") {
+        res.status(200).send("Already processed");
+        return;
+      }
+
+      // --------------------------------------------------
+      // PAYMENT VALIDATION
+      // --------------------------------------------------
+
+      const transaction = event.data;
+
+      const validPayment =
+        transaction?.domain === payment.environment &&
+        transaction?.status === "success" &&
+        transaction?.reference === reference &&
+        transaction?.amount === payment.amount &&
+        transaction?.currency === payment.currency &&
+        transaction?.customer?.email?.toLowerCase() ===
+          payment.email?.toLowerCase();
+
+      if (!validPayment) {
+        console.error(
+          "Paystack webhook payment mismatch",
+          reference
+        );
+
+        res.status(400).send("Payment validation failed");
+        return;
+      }
+
+     // --------------------------------------------------
+// APPLY VERIFIED PAYMENT
+// --------------------------------------------------
+
+// Activate subscription through the shared
+// transaction-safe payment processing function.
+
+const result = await applyVerifiedPayment(
+  reference,
+  transaction
+);
+
+// --------------------------------------------------
+// RECORD WEBHOOK RECEIPT
+// --------------------------------------------------
+
+await paymentRef.set(
+  {
+    webhookReceivedAt: new Date().toISOString(),
+    webhookEvent: event.event,
+    webhookTransactionId: String(transaction.id),
+  },
+  { merge: true }
+);
+
+// --------------------------------------------------
+// ACKNOWLEDGE WEBHOOK
+// --------------------------------------------------
+
+res.status(200).json({
+  success: true,
+  alreadyApplied: result.alreadyApplied === true,
 });
+
+} catch (error) {
+
+  console.error(
+    "Paystack webhook processing error",
+    error
+  );
+
+  res.status(500).send(
+    "Webhook processing failed"
+  );
+
+}
+
   }
 );
