@@ -791,6 +791,73 @@ exports.processPendingRewards = onCall(async (request) => {
 });
 
 
+
+// --------------------------------------------------
+// RECOVER REFERRALS FROM APPLIED PAYMENTS
+// --------------------------------------------------
+
+exports.recoverPendingPaymentReferrals = onSchedule(
+  {
+    schedule: "every 15 minutes",
+    region: "us-central1",
+    timeZone: "Etc/UTC",
+  },
+  async () => {
+
+    const paymentsSnap = await db
+      .collection("paystackPayments")
+      .where("status", "==", "applied")
+      .limit(100)
+      .get();
+
+    for (const paymentDoc of paymentsSnap.docs) {
+
+      const payment = paymentDoc.data();
+
+      if (
+        !payment.organizationId ||
+        payment.environment !== "test" ||
+        !payment.paystackTransactionId ||
+        payment.refundedAt ||
+        payment.reversedAt
+      ) {
+        continue;
+      }
+
+      const referralRef = db
+        .collection("referrals")
+        .doc(payment.organizationId);
+
+      const referralSnap = await referralRef.get();
+
+      if (!referralSnap.exists) continue;
+
+      const referral = referralSnap.data();
+
+      if (
+        referral.status !== "pending" &&
+        referral.status !== "qualified"
+      ) {
+        continue;
+      }
+
+      try {
+        await markReferralQualified(
+          payment.organizationId,
+          paymentDoc.id
+        );
+      } catch (error) {
+        console.error(
+          "Pending referral recovery failed",
+          {
+            paymentReference: paymentDoc.id,
+            message: error.message,
+          }
+        );
+      }
+    }
+  }
+);
 // --------------------------------------------------
 // VERIFIED REFERRAL REWARD RECOVERY
 // --------------------------------------------------
