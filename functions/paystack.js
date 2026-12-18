@@ -345,6 +345,41 @@ async function applyVerifiedPayment(reference, transaction) {
       ? subscriptionSnap.data()
       : {};
 
+      // --------------------------------------------------
+// PAYMENT ORDERING PROTECTION
+// --------------------------------------------------
+
+// A previously applied payment with a different plan
+// requires reconciliation before changing plans.
+
+const existingPaymentReference =
+  subscription.paymentReference || null;
+
+const existingPlanId =
+  subscription.planId || null;
+
+if (
+  existingPaymentReference &&
+  existingPaymentReference !== reference &&
+  existingPlanId &&
+  existingPlanId !== payment.planId
+) {
+
+  tx.update(paymentRef, {
+    status: "reconciliation_required",
+    reconciliationReason: "conflicting_subscription_plan",
+    conflictingPaymentReference: existingPaymentReference,
+    reconciliationRequestedAt: new Date().toISOString(),
+    paystackTransactionId: String(transaction.id),
+  });
+
+  return {
+    success: true,
+    verified: true,
+    subscriptionActivated: false,
+    reconciliationRequired: true,
+  };
+}
     const now = new Date();
 
     const billingPeriod = calculateNextBillingPeriod(
@@ -661,16 +696,40 @@ exports.paystackWebhook = onRequest(
         return;
       }
 
-     // --------------------------------------------------
-// APPLY VERIFIED PAYMENT
+// --------------------------------------------------
+// INDEPENDENT PAYSTACK VERIFICATION
 // --------------------------------------------------
 
-// Activate subscription through the shared
-// transaction-safe payment processing function.
+const verifyResponse = await fetch(
+  `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+  {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${PAYSTACK_SECRET_KEY.value()}`,
+    },
+    signal: AbortSignal.timeout(20000),
+  }
+);
+
+if (!verifyResponse.ok) {
+  throw new Error("Paystack verification request failed");
+}
+
+const verificationResult = await verifyResponse.json();
+
+if (
+  verificationResult.status !== true ||
+  !verificationResult.data
+) {
+  throw new Error("Invalid Paystack verification response");
+}
+
+// Apply only the transaction independently
+// confirmed by Paystack's verification API.
 
 const result = await applyVerifiedPayment(
   reference,
-  transaction
+  verificationResult.data
 );
 
 // --------------------------------------------------
