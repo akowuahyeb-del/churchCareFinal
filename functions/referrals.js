@@ -582,6 +582,7 @@ exports.onSubscriptionActivated = onDocumentUpdated(
     );
   }
 );
+
 function assertPaymentEligible(payment, refereeOrgId) {
   if (
     !payment ||
@@ -598,6 +599,7 @@ function assertPaymentEligible(payment, refereeOrgId) {
     );
   }
 }
+
 
 
 async function markReferralQualified(refereeOrgId, paymentReference) {
@@ -631,17 +633,22 @@ async function markReferralQualified(refereeOrgId, paymentReference) {
 
     const payment = paymentSnap.data();
 
- assertPaymentEligible(payment, refereeOrgId);
- 
- {
-      throw new Error("Verified applied payment required");
-    }
+assertPaymentEligible(payment, refereeOrgId);
 
     if (!referralSnap.exists) {
       return { eligible: false };
     }
 
     const referral = referralSnap.data();
+
+    if (
+  referral.reconciliationRequired === true ||
+  referral.rewardReviewRequired === true
+) {
+  throw new Error(
+    "Referral rewards blocked pending financial reconciliation"
+  );
+}
 
     if (referral.status === "rewarded" || referral.rewardedAt) {
       return { eligible: false, alreadyRewarded: true };
@@ -750,31 +757,58 @@ async function markReferralQualified(refereeOrgId, paymentReference) {
     });
   }
 
-  const now = new Date().toISOString();
+const now = new Date().toISOString();
 
-  await db.runTransaction(async (tx) => {
-    const snap = await tx.get(referralRef);
+await db.runTransaction(async (tx) => {
+  const [paymentSnap, referralSnap] = await Promise.all([
+    tx.get(paymentRef),
+    tx.get(referralRef),
+  ]);
 
-    if (!snap.exists) {
-      throw new Error("Referral disappeared during processing");
-    }
+  if (!paymentSnap.exists) {
+    throw new Error("Qualifying payment no longer exists");
+  }
 
-    if (snap.data().status === "rewarded") {
-      return;
-    }
+  assertPaymentEligible(
+    paymentSnap.data(),
+    refereeOrgId
+  );
 
-    if (
-      snap.data().qualifyingPaymentReference !== paymentReference
-    ) {
-      throw new Error("Referral payment reference mismatch");
-    }
+  if (!referralSnap.exists) {
+    throw new Error("Referral disappeared during processing");
+  }
 
-    tx.update(referralRef, {
-      status: "rewarded",
-      rewardedAt: now,
-      qualifyingPaymentReference: paymentReference,
-    });
+  const currentReferral = referralSnap.data();
+
+  if (
+    currentReferral.reconciliationRequired === true ||
+    currentReferral.rewardReviewRequired === true
+  ) {
+    throw new Error(
+      "Referral requires financial reconciliation"
+    );
+  }
+
+  if (currentReferral.status === "rewarded") {
+    return;
+  }
+
+  if (
+    currentReferral.status !== "qualified" ||
+    currentReferral.qualifyingPaymentReference !==
+      paymentReference
+  ) {
+    throw new Error(
+      "Referral qualification state mismatch"
+    );
+  }
+
+  tx.update(referralRef, {
+    status: "rewarded",
+    rewardedAt: now,
+    qualifyingPaymentReference: paymentReference,
   });
+});
 
   return {
     success: true,

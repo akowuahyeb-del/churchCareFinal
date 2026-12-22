@@ -626,6 +626,107 @@ if (!verified) {
 return await applyVerifiedPayment(reference, transaction);
   }
 );
+
+// --------------------------------------------------
+// PAYMENT REVERSAL RECONCILIATION
+// --------------------------------------------------
+
+async function flagPaymentForReconciliation(
+  reference,
+  reason,
+  confirmedReversal = false
+) {
+  const paymentRef = db
+    .collection("paystackPayments")
+    .doc(reference);
+
+  return db.runTransaction(async (tx) => {
+    const paymentSnap = await tx.get(paymentRef);
+
+    if (!paymentSnap.exists) {
+      return { found: false };
+    }
+
+    const payment = paymentSnap.data();
+
+    if (payment.environment !== "test") {
+      throw new Error("Unsupported payment environment");
+    }
+
+    const referralRef = db
+      .collection("referrals")
+      .doc(payment.organizationId);
+
+    const subscriptionRef = db
+      .collection("organizations")
+      .doc(payment.organizationId)
+      .collection("entities")
+      .doc(payment.entityId)
+      .collection("billing")
+      .doc("subscription");
+
+    // All reads must precede transaction writes.
+    const [referralSnap, subscriptionSnap] =
+      await Promise.all([
+        tx.get(referralRef),
+        tx.get(subscriptionRef),
+      ]);
+
+    const now = new Date().toISOString();
+
+    const alreadyReversed =
+      payment.status === "reversed" ||
+      Boolean(payment.reversedAt);
+
+    tx.update(paymentRef, {
+      status:
+        confirmedReversal || alreadyReversed
+          ? "reversed"
+          : "reconciliation_required",
+
+      reconciliationRequired: true,
+      reconciliationReason: reason,
+      reconciliationRequestedAt:
+        payment.reconciliationRequestedAt || now,
+
+      ...(confirmedReversal
+        ? { reversedAt: payment.reversedAt || now }
+        : {}),
+    });
+
+    if (
+      referralSnap.exists &&
+      referralSnap.data().qualifyingPaymentReference ===
+        reference
+    ) {
+      tx.update(referralRef, {
+        reconciliationRequired: true,
+        rewardReviewRequired: true,
+        rewardReviewReason: reason,
+        rewardReviewRequestedAt: now,
+      });
+    }
+
+    if (
+      subscriptionSnap.exists &&
+      subscriptionSnap.data().paymentReference ===
+        reference
+    ) {
+      tx.update(subscriptionRef, {
+        paymentReconciliationRequired: true,
+        paymentReconciliationReason: reason,
+        paymentReconciliationRequestedAt: now,
+      });
+    }
+
+    return {
+      found: true,
+      organizationId: payment.organizationId,
+      paymentReference: reference,
+      reconciliationRequired: true,
+    };
+  });
+}
 // --------------------------------------------------
 // PAYSTACK WEBHOOK
 // --------------------------------------------------
@@ -693,6 +794,77 @@ exports.paystackWebhook = onRequest(
       // --------------------------------------------------
 
       const event = JSON.parse(rawBody.toString("utf8"));
+      // --------------------------------------------------
+// REFUND RECONCILIATION
+// --------------------------------------------------
+
+if (event.event === "refund.processed") {
+  const refund = event.data || {};
+
+  const reference =
+    refund.transaction?.reference ||
+    refund.transaction_reference;
+
+  if (
+    typeof reference !== "string" ||
+    !/^CC-[a-f0-9-]{36}$/i.test(reference)
+  ) {
+    res.status(200).send("Unmatched refund");
+    return;
+  }
+
+  const paymentRef = db
+    .collection("paystackPayments")
+    .doc(reference);
+
+  const paymentSnap = await paymentRef.get();
+
+  if (!paymentSnap.exists) {
+    res.status(200).send("Payment not registered");
+    return;
+  }
+
+  const payment = paymentSnap.data();
+
+  // Validate the original transaction identity.
+  if (
+    !payment.paystackTransactionId ||
+    String(refund.transaction?.id) !==
+      String(payment.paystackTransactionId)
+  ) {
+    res.status(400).send("Refund transaction mismatch");
+    return;
+  }
+
+  if (
+    refund.domain !== payment.environment ||
+    refund.currency !== payment.currency ||
+    !Number.isSafeInteger(refund.amount) ||
+    refund.amount <= 0 ||
+    refund.amount > payment.amount
+  ) {
+    res.status(400).send("Refund details mismatch");
+    return;
+  }
+
+  // Partial refunds require manual financial review.
+  const fullRefund = refund.amount === payment.amount;
+
+  await flagPaymentForReconciliation(
+    reference,
+    fullRefund
+      ? "paystack_full_refund"
+      : "paystack_partial_refund",
+    fullRefund
+  );
+
+  res.status(200).json({
+    success: true,
+    reconciliationRequired: true,
+  });
+
+  return;
+}
 
       if (event.event !== "charge.success") {
         res.status(200).send("Event ignored");
