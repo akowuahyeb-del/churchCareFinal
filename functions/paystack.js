@@ -16,6 +16,7 @@ const {
 } = require("crypto");
 
 const db = getFirestore();
+const { markReferralQualified } = require("./referrals");
 
 const PAYSTACK_SECRET_KEY = defineSecret("PAYSTACK_SECRET_KEY");
 
@@ -284,7 +285,7 @@ async function applyVerifiedPayment(reference, transaction) {
     .collection("paystackPayments")
     .doc(reference);
 
-  return db.runTransaction(async (tx) => {
+  const result = await db.runTransaction(async (tx) => {
 
     const paymentSnap = await tx.get(paymentRef);
 
@@ -414,17 +415,43 @@ if (
       paystackStatus: transaction.status,
     });
 
-    return {
-      success: true,
-      verified: true,
-      subscriptionActivated: true,
-      alreadyApplied: false,
-      planId: payment.planId,
-      currentPeriodEnd: billingPeriod.currentPeriodEnd,
-    };
+   return {
+  success: true,
+  verified: true,
+  subscriptionActivated: true,
+  alreadyApplied: false,
+  organizationId: payment.organizationId,
+  planId: payment.planId,
+  currentPeriodEnd: billingPeriod.currentPeriodEnd,
+};
 
-  });
+   });
 
+  // Qualify referrals only after the payment
+  // and subscription transaction has committed.
+
+  if (
+    result.subscriptionActivated === true &&
+    result.alreadyApplied !== true &&
+    result.reconciliationRequired !== true
+  ) {
+    try {
+      await markReferralQualified(
+        result.organizationId,
+        reference
+      );
+    } catch (error) {
+      console.error(
+        "Referral qualification failed:",
+        {
+          reference,
+          message: error.message,
+        }
+      );
+    }
+  }
+
+  return result;
 }
 
 // --------------------------------------------------
