@@ -5,7 +5,9 @@ const {
   onDocumentCreated,
 } = require("firebase-functions/v2/firestore");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
-const { grantEntitlement } = require("./entitlements");
+const {
+  grantEntitlement,
+} = require("./entitlements");
 
 const db = getFirestore();
 
@@ -879,6 +881,221 @@ await db.runTransaction(async (tx) => {
   };
 }
 
+// --------------------------------------------------
+// CONFIRMED REFERRAL PAYMENT REVERSAL
+// --------------------------------------------------
+
+async function compensateReversedReferral(
+  refereeOrgId,
+  paymentReference
+) {
+  const paymentRef = db
+    .collection("paystackPayments")
+    .doc(paymentReference);
+
+  const referralRef = db
+    .collection("referrals")
+    .doc(refereeOrgId);
+
+  return db.runTransaction(async (tx) => {
+    // Read payment and referral first.
+    const [paymentSnap, referralSnap] = await Promise.all([
+      tx.get(paymentRef),
+      tx.get(referralRef),
+    ]);
+
+    if (!paymentSnap.exists || !referralSnap.exists) {
+      throw new Error(
+        "Payment or referral not found"
+      );
+    }
+
+    const payment = paymentSnap.data();
+    const referral = referralSnap.data();
+
+    // Never compensate an unconfirmed reversal.
+    if (
+      payment.status !== "reversed" ||
+      !payment.reversedAt ||
+      payment.organizationId !== refereeOrgId ||
+      referral.qualifyingPaymentReference !==
+        paymentReference
+    ) {
+      throw new Error(
+        "Confirmed matching payment reversal required"
+      );
+    }
+
+    if (referral.compensationCompletedAt) {
+      return {
+        success: true,
+        alreadyCompensated: true,
+      };
+    }
+
+    const entitlementRef = db
+      .collection("organizations")
+      .doc(referral.referrerOrgId)
+      .collection("entitlements")
+      .doc(`referral_${referralRef.id}_discount_percent`);
+
+    let memberRef = null;
+    let awardRef = null;
+    let reversalRef = null;
+
+    if (
+      referral.referrerType === "member" &&
+      referral.referrerEntityId &&
+      referral.referrerMemberId
+    ) {
+      memberRef = db
+        .collection("organizations")
+        .doc(referral.referrerOrgId)
+        .collection("entities")
+        .doc(referral.referrerEntityId)
+        .collection("members")
+        .doc(referral.referrerMemberId);
+
+      awardRef = memberRef
+        .collection("rewardLedger")
+        .doc(`referral_${referralRef.id}`);
+
+      reversalRef = memberRef
+        .collection("rewardLedger")
+        .doc(`reversal_referral_${referralRef.id}`);
+    }
+
+    // Complete every read before any write.
+    const entitlementSnap = await tx.get(entitlementRef);
+
+    let memberSnap = null;
+    let awardSnap = null;
+    let reversalSnap = null;
+
+    if (memberRef) {
+      [memberSnap, awardSnap, reversalSnap] =
+        await Promise.all([
+          tx.get(memberRef),
+          tx.get(awardRef),
+          tx.get(reversalRef),
+        ]);
+    }
+
+    const now = new Date().toISOString();
+
+    let recoveredPoints = 0;
+    let unrecoveredPoints = 0;
+
+    if (memberRef && awardSnap?.exists) {
+      if (!memberSnap?.exists) {
+        throw new Error(
+          "Reward recipient no longer exists"
+        );
+      }
+
+      const originalAward = awardSnap.data();
+
+      if (
+        originalAward.reason !== "referral" ||
+        originalAward.relatedId !== referralRef.id ||
+        !Number.isSafeInteger(originalAward.amount) ||
+        originalAward.amount <= 0
+      ) {
+        throw new Error(
+          "Original referral award is invalid"
+        );
+      }
+
+      if (reversalSnap.exists) {
+        throw new Error(
+          "Existing compensation requires reconciliation"
+        );
+      }
+
+      const available = memberSnap.data().rewardPoints;
+
+      if (
+        !Number.isSafeInteger(available) ||
+        available < 0
+      ) {
+        throw new Error(
+          "Invalid member reward balance"
+        );
+      }
+
+      recoveredPoints = Math.min(
+        available,
+        originalAward.amount
+      );
+
+      unrecoveredPoints =
+        originalAward.amount - recoveredPoints;
+
+      if (recoveredPoints > 0) {
+        tx.update(memberRef, {
+          rewardPoints:
+            FieldValue.increment(-recoveredPoints),
+        });
+      }
+
+      // Deterministic reversal ledger.
+      tx.create(reversalRef, {
+        amount: -recoveredPoints,
+        originalAwardAmount: originalAward.amount,
+        recoveredPoints,
+        unrecoveredPoints,
+        rewardType: "points",
+        reason: "referral_payment_reversal",
+        relatedId: referralRef.id,
+        paymentReference,
+        createdAt: now,
+      });
+    }
+
+    // Revoke the original referral discount.
+    if (entitlementSnap.exists) {
+      const entitlement = entitlementSnap.data();
+
+      if (
+        entitlement.source !== "referral" ||
+        entitlement.sourceId !== referralRef.id ||
+        entitlement.type !== "discount_percent"
+      ) {
+        throw new Error(
+          "Referral entitlement identity mismatch"
+        );
+      }
+
+      if (entitlement.active === true) {
+        tx.update(entitlementRef, {
+          active: false,
+          revokedBy: "system",
+          revokedAt: now,
+          revocationReason:
+            "qualifying_payment_reversed",
+        });
+      }
+    }
+
+    tx.update(referralRef, {
+      reconciliationRequired: true,
+      rewardReviewRequired: true,
+      compensationCompletedAt: now,
+      compensationPaymentReference: paymentReference,
+      recoveredPoints,
+      unrecoveredPoints,
+    });
+
+    return {
+      success: true,
+      alreadyCompensated: false,
+      recoveredPoints,
+      unrecoveredPoints,
+    };
+  });
+}
+
+
 exports.processPendingRewards = onCall(async (request) => {
   if (!request.auth?.uid) {
     throw new HttpsError(
@@ -1034,5 +1251,7 @@ module.exports.awardMemberPoints =
 
 module.exports.markReferralQualified =
   markReferralQualified;
+  module.exports.compensateReversedReferral =
+  compensateReversedReferral;
   module.exports.processPendingRewards =
   exports.processPendingRewards;

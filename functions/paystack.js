@@ -16,7 +16,10 @@ const {
 } = require("crypto");
 
 const db = getFirestore();
-const { markReferralQualified } = require("./referrals");
+const {
+  markReferralQualified,
+  compensateReversedReferral,
+} = require("./referrals");
 
 const PAYSTACK_SECRET_KEY = defineSecret("PAYSTACK_SECRET_KEY");
 
@@ -441,6 +444,7 @@ if (
 
    });
 
+
   // Qualify referrals only after the payment
   // and subscription transaction has committed.
 
@@ -588,24 +592,29 @@ if (!verified) {
     String(transaction?.id) ===
       String(payment.paystackTransactionId)
   ) {
-    await db.runTransaction(async (tx) => {
-      const currentSnap = await tx.get(paymentRef);
+   await flagPaymentForReconciliation(
+  reference,
+  "paystack_transaction_reversed",
+  true
+);
 
-      if (!currentSnap.exists) {
-        throw new Error("Payment record disappeared");
-      }
+    // Compensate referral rewards only after
+// the confirmed reversal is recorded.
 
-      const current = currentSnap.data();
-
-      if (current.status === "applied") {
-        tx.update(paymentRef, {
-          status: "reversed",
-          reversedAt: new Date().toISOString(),
-          reconciliationRequired: true,
-          reconciliationReason: "paystack_transaction_reversed",
-        });
-      }
-    });
+try {
+  await compensateReversedReferral(
+    payment.organizationId,
+    reference
+  );
+} catch (error) {
+  console.error(
+    "Referral compensation requires recovery:",
+    {
+      reference,
+      message: error.message,
+    }
+  );
+}
 
     return {
       success: false,
@@ -849,21 +858,39 @@ if (event.event === "refund.processed") {
 
   // Partial refunds require manual financial review.
   const fullRefund = refund.amount === payment.amount;
+await flagPaymentForReconciliation(
+  reference,
+  fullRefund
+    ? "paystack_full_refund"
+    : "paystack_partial_refund",
+  fullRefund
+);
 
-  await flagPaymentForReconciliation(
-    reference,
-    fullRefund
-      ? "paystack_full_refund"
-      : "paystack_partial_refund",
-    fullRefund
-  );
+// Only full refunds trigger automatic compensation.
+// Partial refunds remain pending financial review.
+if (fullRefund) {
+  try {
+    await compensateReversedReferral(
+      payment.organizationId,
+      reference
+    );
+  } catch (error) {
+    console.error(
+      "Full refund compensation requires recovery:",
+      {
+        reference,
+        message: error.message,
+      }
+    );
+  }
+}
 
-  res.status(200).json({
-    success: true,
-    reconciliationRequired: true,
-  });
+res.status(200).json({
+  success: true,
+  reconciliationRequired: true,
+});
 
-  return;
+return;
 }
 
       if (event.event !== "charge.success") {
