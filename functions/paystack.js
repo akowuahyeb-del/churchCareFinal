@@ -296,23 +296,37 @@ async function applyVerifiedPayment(reference, transaction) {
     const payment = paymentSnap.data();
 
     // Never apply the same payment twice.
-    if (payment.status === "applied") {
-      return {
-        success: true,
-        verified: true,
-        subscriptionActivated: true,
-        alreadyApplied: true,
-      };
-    }
+   if (payment.status === "applied") {
+  if (
+    payment.refundedAt ||
+    payment.reversedAt ||
+    payment.reconciliationRequired === true ||
+    transaction?.status !== "success" ||
+    transaction?.reference !== reference ||
+    String(transaction?.id) !==
+      String(payment.paystackTransactionId)
+  ) {
+    throw new Error(
+      "Applied payment requires financial reconciliation"
+    );
+  }
 
-    if (
-      payment.status !== "pending" &&
-      payment.status !== "verified"
-    ) {
-      throw new Error(
-        "Payment is not eligible for activation"
-      );
-    }
+  return {
+    success: true,
+    verified: true,
+    subscriptionActivated: true,
+    alreadyApplied: true,
+  };
+}
+
+if (
+  payment.status !== "pending" &&
+  payment.status !== "verified"
+) {
+  throw new Error(
+    "Payment is not eligible for activation"
+  );
+}
 
     // Validate the transaction against the stored
     // server-generated payment record.
@@ -513,19 +527,10 @@ exports.verifyPaystackPayment = onCall(
     }
 
 
-if (payment.status === "applied") {
-  return {
-    success: true,
-    verified: true,
-    subscriptionActivated: true,
-    alreadyApplied: true,
-  };
-}
-
-
-   if (
+if (
   payment.status !== "pending" &&
-  payment.status !== "verified"
+  payment.status !== "verified" &&
+  payment.status !== "applied"
 ) {
       throw new HttpsError(
         "failed-precondition",
@@ -574,14 +579,49 @@ if (payment.status === "applied") {
       transaction?.currency === payment.currency &&
       transaction?.customer?.email?.toLowerCase() ===
         payment.email?.toLowerCase();
+if (!verified) {
+  if (
+    payment.status === "applied" &&
+    transaction?.status === "reversed" &&
+    transaction?.reference === reference &&
+    transaction?.domain === payment.environment &&
+    String(transaction?.id) ===
+      String(payment.paystackTransactionId)
+  ) {
+    await db.runTransaction(async (tx) => {
+      const currentSnap = await tx.get(paymentRef);
 
-    if (!verified) {
-      return {
-        success: false,
-        verified: false,
-        message: "Payment has not been successfully verified",
-      };
-    }
+      if (!currentSnap.exists) {
+        throw new Error("Payment record disappeared");
+      }
+
+      const current = currentSnap.data();
+
+      if (current.status === "applied") {
+        tx.update(paymentRef, {
+          status: "reversed",
+          reversedAt: new Date().toISOString(),
+          reconciliationRequired: true,
+          reconciliationReason: "paystack_transaction_reversed",
+        });
+      }
+    });
+
+    return {
+      success: false,
+      verified: false,
+      reversed: true,
+      reconciliationRequired: true,
+      message: "Payment reversed; financial reconciliation required",
+    };
+  }
+
+  return {
+    success: false,
+    verified: false,
+    message: "Payment has not been successfully verified",
+  };
+}
 
 return await applyVerifiedPayment(reference, transaction);
   }
