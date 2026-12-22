@@ -582,6 +582,23 @@ exports.onSubscriptionActivated = onDocumentUpdated(
     );
   }
 );
+function assertPaymentEligible(payment, refereeOrgId) {
+  if (
+    !payment ||
+    payment.status !== "applied" ||
+    payment.organizationId !== refereeOrgId ||
+    payment.environment !== "test" ||
+    !payment.paystackTransactionId ||
+    payment.refundedAt ||
+    payment.reversedAt ||
+    payment.reconciliationRequired === true
+  ) {
+    throw new Error(
+      "Payment is not eligible for referral rewards"
+    );
+  }
+}
+
 
 async function markReferralQualified(refereeOrgId, paymentReference) {
   if (
@@ -614,12 +631,9 @@ async function markReferralQualified(refereeOrgId, paymentReference) {
 
     const payment = paymentSnap.data();
 
-    if (
-      payment.status !== "applied" ||
-      payment.organizationId !== refereeOrgId ||
-      payment.environment !== "test" ||
-      !payment.paystackTransactionId
-    ) {
+ assertPaymentEligible(payment, refereeOrgId);
+ 
+ {
       throw new Error("Verified applied payment required");
     }
 
@@ -814,15 +828,16 @@ exports.recoverPendingPaymentReferrals = onSchedule(
 
       const payment = paymentDoc.data();
 
-      if (
-        !payment.organizationId ||
-        payment.environment !== "test" ||
-        !payment.paystackTransactionId ||
-        payment.refundedAt ||
-        payment.reversedAt
-      ) {
-        continue;
-      }
+     if (
+  !payment.organizationId ||
+  payment.environment !== "test" ||
+  !payment.paystackTransactionId ||
+  payment.refundedAt ||
+  payment.reversedAt ||
+  payment.reconciliationRequired === true
+) {
+  continue;
+}
 
       const referralRef = db
         .collection("referrals")
