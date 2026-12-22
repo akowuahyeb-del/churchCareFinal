@@ -151,26 +151,86 @@ const entitlementData = {
 };
 
 if (source === "referral") {
-  try {
-    // Create only if the referral entitlement does not exist.
-    await ref.create(entitlementData);
-  } catch (error) {
-    // Firestore ALREADY_EXISTS: another execution created it.
-    if (error.code === 6 || error.code === "already-exists") {
-      const existing = await ref.get();
+  const referralRef = db
+    .collection("referrals")
+    .doc(sourceId);
 
-      if (
-        existing.exists &&
-        existing.data().source === source &&
-        existing.data().sourceId === sourceId &&
-        existing.data().type === type
-      ) {
-        return ref.id;
-      }
+  await db.runTransaction(async (tx) => {
+    const referralSnap = await tx.get(referralRef);
+
+    if (!referralSnap.exists) {
+      throw new Error("Referral not found");
     }
 
-    throw error;
+    const referral = referralSnap.data();
+
+    if (
+      referral.status !== "qualified" ||
+      referral.referrerOrgId !== organizationId ||
+      referral.reconciliationRequired === true ||
+      referral.rewardReviewRequired === true ||
+      !referral.qualifyingPaymentReference
+    ) {
+      throw new Error(
+        "Referral is not eligible for entitlement"
+      );
+    }
+
+    const paymentRef = db
+      .collection("paystackPayments")
+      .doc(referral.qualifyingPaymentReference);
+
+    const [paymentSnap, existingEntitlement] =
+      await Promise.all([
+        tx.get(paymentRef),
+        tx.get(ref),
+      ]);
+
+    if (!paymentSnap.exists) {
+      throw new Error("Qualifying payment not found");
+    }
+
+    const payment = paymentSnap.data();
+
+    if (
+      payment.status !== "applied" ||
+      payment.organizationId !== referral.refereeOrgId ||
+      payment.environment !== "test" ||
+      !payment.paystackTransactionId ||
+      payment.refundedAt ||
+      payment.reversedAt ||
+      payment.reconciliationRequired === true
+    ) {
+      throw new Error(
+        "Payment is not eligible for referral entitlement"
+      );
+    }
+if (existingEntitlement.exists) {
+  const existing = existingEntitlement.data();
+
+  if (
+    existing.source !== "referral" ||
+    existing.sourceId !== sourceId ||
+    existing.type !== type
+  ) {
+    throw new Error(
+      "Existing entitlement does not match referral"
+    );
   }
+
+  // Never silently reactivate a revoked referral reward.
+  if (existing.active !== true) {
+    throw new Error(
+      "Referral entitlement was revoked; reconciliation required"
+    );
+  }
+
+  // Already granted and still active.
+  return;
+}
+
+    tx.create(ref, entitlementData);
+  });
 } else {
   await ref.set(entitlementData);
 }

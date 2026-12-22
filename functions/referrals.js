@@ -499,38 +499,99 @@ async function awardMemberPoints({
           .doc();
 
   return await db.runTransaction(async (tx) => {
-    // Check whether this referral has already awarded points.
-    const existingReward = await tx.get(ledgerRef);
+  // Referral rewards must remain linked to
+  // an eligible, verified payment.
 
-    if (existingReward.exists) {
-      return {
-        success: true,
-        alreadyAwarded: true,
-        ledgerId: ledgerRef.id,
-      };
+  let referralSnap = null;
+  let paymentSnap = null;
+
+  if (reason === "referral") {
+    const referralRef = db
+      .collection("referrals")
+      .doc(relatedId);
+
+    referralSnap = await tx.get(referralRef);
+
+    if (!referralSnap.exists) {
+      throw new Error("Referral not found");
     }
 
-    // Credit points and record the award atomically.
-    tx.update(memberRef, {
-      rewardPoints: FieldValue.increment(amount),
-    });
+    const referral = referralSnap.data();
 
-    tx.create(ledgerRef, {
-      amount,
-      rewardType: "points",
-      reason,
-      relatedId: relatedId || null,
-      redemptionStatus: null,
-      redemptionRequestedAt: null,
-      createdAt: new Date().toISOString(),
-    });
+    if (
+      referral.status !== "qualified" ||
+      referral.reconciliationRequired === true ||
+      referral.rewardReviewRequired === true ||
+      !referral.qualifyingPaymentReference
+    ) {
+      throw new Error(
+        "Referral is not eligible for member points"
+      );
+    }
 
+    const paymentRef = db
+      .collection("paystackPayments")
+      .doc(referral.qualifyingPaymentReference);
+
+    paymentSnap = await tx.get(paymentRef);
+
+    if (!paymentSnap.exists) {
+      throw new Error("Qualifying payment not found");
+    }
+
+    assertPaymentEligible(
+      paymentSnap.data(),
+      referral.refereeOrgId
+    );
+
+    if (
+      referral.referrerType !== "member" ||
+      referral.referrerOrgId !== organizationId ||
+      referral.referrerEntityId !== entityId ||
+      referral.referrerMemberId !== memberId
+    ) {
+      throw new Error(
+        "Referral beneficiary mismatch"
+      );
+    }
+  }
+
+  const existingReward = await tx.get(ledgerRef);
+
+  if (existingReward.exists) {
     return {
       success: true,
-      alreadyAwarded: false,
+      alreadyAwarded: true,
       ledgerId: ledgerRef.id,
     };
+  }
+
+  const memberSnap = await tx.get(memberRef);
+
+  if (!memberSnap.exists) {
+    throw new Error("Reward recipient not found");
+  }
+
+  tx.update(memberRef, {
+    rewardPoints: FieldValue.increment(amount),
   });
+
+  tx.create(ledgerRef, {
+    amount,
+    rewardType: "points",
+    reason,
+    relatedId: relatedId || null,
+    redemptionStatus: null,
+    redemptionRequestedAt: null,
+    createdAt: new Date().toISOString(),
+  });
+
+  return {
+    success: true,
+    alreadyAwarded: false,
+    ledgerId: ledgerRef.id,
+  };
+});
 }
 async function getReferralRewardsConfig() {
 
