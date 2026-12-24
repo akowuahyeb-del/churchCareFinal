@@ -292,6 +292,17 @@ exports.processExpiredCancellations =
 Object.assign(exports, require("./entitlements"));
 Object.assign(exports, require("./promotions"));
 Object.assign(exports, require("./waivers"));
-Object.assign(exports, require("./referrals"));
+const referralFunctions = require("./referrals");
+
+Object.entries(referralFunctions).forEach(([name, fn]) => {
+  if (
+    name !== "compensateReversedReferral" &&
+    name !== "markReferralQualified" &&
+    name !== "awardMemberPoints" &&
+    name !== "awardTokens"
+  ) {
+    exports[name] = fn;
+  }
+});
 Object.assign(exports, require("./marketplace"));
 Object.assign(exports, require("./subscriptionNotifications"));
