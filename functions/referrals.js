@@ -1185,6 +1185,71 @@ exports.recoverPendingPaymentReferrals = onSchedule(
     }
   }
 );
+
+// --------------------------------------------------
+// RECOVER FAILED REFERRAL COMPENSATION
+// --------------------------------------------------
+
+exports.recoverReversedReferralCompensation = onSchedule(
+  {
+    schedule: "every 15 minutes",
+    region: "us-central1",
+    timeZone: "Etc/UTC",
+  },
+  async () => {
+    const paymentsSnap = await db
+      .collection("paystackPayments")
+      .where("status", "==", "reversed")
+      .limit(100)
+      .get();
+
+    for (const paymentDoc of paymentsSnap.docs) {
+      const payment = paymentDoc.data();
+
+      if (
+        payment.environment !== "test" ||
+        !payment.organizationId ||
+        !payment.reversedAt
+      ) {
+        continue;
+      }
+
+      const referralRef = db
+        .collection("referrals")
+        .doc(payment.organizationId);
+
+      const referralSnap = await referralRef.get();
+
+      // Not every payment has an associated referral.
+      if (!referralSnap.exists) continue;
+
+      const referral = referralSnap.data();
+
+      if (
+        referral.qualifyingPaymentReference !== paymentDoc.id ||
+        referral.compensationCompletedAt
+      ) {
+        continue;
+      }
+
+      try {
+        await compensateReversedReferral(
+          payment.organizationId,
+          paymentDoc.id
+        );
+      } catch (error) {
+        console.error(
+          "Referral compensation recovery failed:",
+          {
+            paymentReference: paymentDoc.id,
+            message: error.message,
+          }
+        );
+      }
+    }
+  }
+);
+
 // --------------------------------------------------
 // VERIFIED REFERRAL REWARD RECOVERY
 // --------------------------------------------------

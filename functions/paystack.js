@@ -408,21 +408,31 @@ if (
       now
     );
 
-    // Apply subscription and payment status atomically.
-    tx.set(
-      subscriptionRef,
-      {
-        planId: payment.planId,
-        status: "active",
-        currentPeriodStart: billingPeriod.currentPeriodStart,
-        currentPeriodEnd: billingPeriod.currentPeriodEnd,
-        cancelAtPeriodEnd: false,
-        paymentProvider: "paystack",
-        paymentReference: reference,
-        updatedAt: now.toISOString(),
-      },
-      { merge: true }
-    );
+  tx.set(
+  subscriptionRef,
+  {
+    planId: payment.planId,
+    status: "active",
+
+    currentPeriodStart: billingPeriod.currentPeriodStart,
+    currentPeriodEnd: billingPeriod.currentPeriodEnd,
+
+    cancelAtPeriodEnd: false,
+
+    paymentProvider: "paystack",
+    paymentReference: reference,
+
+    // Clear payment-review restrictions only
+    // after this new payment is verified.
+    paymentReconciliationRequired: false,
+    paymentReconciliationReason: null,
+    paymentReconciliationRequestedAt: null,
+    paymentReviewStartedAt: null,
+
+    updatedAt: now.toISOString(),
+  },
+  { merge: true }
+);
 
     tx.update(paymentRef, {
       status: "applied",
@@ -683,26 +693,31 @@ async function flagPaymentForReconciliation(
 
     const now = new Date().toISOString();
 
-    const alreadyReversed =
-      payment.status === "reversed" ||
-      Boolean(payment.reversedAt);
+const alreadyReversed =
+  payment.status === "reversed" ||
+  Boolean(payment.reversedAt);
 
-    tx.update(paymentRef, {
-      status:
-        confirmedReversal || alreadyReversed
-          ? "reversed"
-          : "reconciliation_required",
+const shouldMarkReversed =
+  confirmedReversal === true || alreadyReversed;
 
-      reconciliationRequired: true,
-      reconciliationReason: reason,
-      reconciliationRequestedAt:
-        payment.reconciliationRequestedAt || now,
+tx.update(paymentRef, {
+  status: shouldMarkReversed
+    ? "reversed"
+    : "reconciliation_required",
 
-      ...(confirmedReversal
-        ? { reversedAt: payment.reversedAt || now }
-        : {}),
-    });
+  reconciliationRequired: true,
 
+  reconciliationReason: reason,
+
+  reconciliationRequestedAt:
+    payment.reconciliationRequestedAt || now,
+
+  ...(shouldMarkReversed
+    ? {
+        reversedAt: payment.reversedAt || now,
+      }
+    : {}),
+});
     if (
       referralSnap.exists &&
       referralSnap.data().qualifyingPaymentReference ===
@@ -716,17 +731,30 @@ async function flagPaymentForReconciliation(
       });
     }
 
-    if (
-      subscriptionSnap.exists &&
-      subscriptionSnap.data().paymentReference ===
-        reference
-    ) {
-      tx.update(subscriptionRef, {
-        paymentReconciliationRequired: true,
-        paymentReconciliationReason: reason,
-        paymentReconciliationRequestedAt: now,
-      });
-    }
+  if (
+  subscriptionSnap.exists &&
+  subscriptionSnap.data().paymentReference === reference
+) {
+  const subscription = subscriptionSnap.data();
+
+  const updates = {
+    paymentReconciliationRequired: true,
+    paymentReconciliationReason: reason,
+    paymentReconciliationRequestedAt: now,
+  };
+
+  // Restrict access only when the payment supporting
+  // the current subscription is confirmed reversed.
+  if (
+    confirmedReversal === true &&
+    subscription.status === "active"
+  ) {
+    updates.status = "payment_review";
+    updates.paymentReviewStartedAt = now;
+  }
+
+  tx.update(subscriptionRef, updates);
+}
 
     return {
       found: true,

@@ -348,6 +348,16 @@ const isSubscriptionExpired =
   ) &&
   !hasValidWaiver;
 
+
+// --------------------------------------------------
+// PAYMENT RECONCILIATION ACCESS PROTECTION
+// --------------------------------------------------
+
+const paymentReviewRequired =
+  subscription?.status === "payment_review" ||
+  subscription?.paymentReconciliationRequired === true;
+
+
 // ============================================
 // EFFECTIVE SUBSCRIPTION ACCESS
 // ============================================
@@ -372,9 +382,10 @@ const isActive =
       subscription?.status === "canceled" &&
       !isCanceledAndExpired
     )
-  ) &&
-  !isCanceledAndExpired &&
-  !isSubscriptionExpired;
+ ) &&
+!isCanceledAndExpired &&
+!isSubscriptionExpired &&
+!paymentReviewRequired;
 
 // Automatically downgrade expired subscriptions
 const effectivePlanId =
