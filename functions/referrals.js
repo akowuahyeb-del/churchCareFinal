@@ -383,77 +383,64 @@ await createReferral({
   );
 
 exports.processPendingReferralLinks = onCall(
-  async (request) => {
+  async () => {
 
-    // ------------------------------------------
-    // SUPER ADMIN AUTHORIZATION
-    // ------------------------------------------
+    const pendingSnap =
+      await db
+        .collection(
+          "pendingReferralLinks"
+        )
+        .where(
+          "status",
+          "==",
+          "pending"
+        )
+        .get();
 
-    if (!request.auth?.uid) {
-      throw new HttpsError(
-        "unauthenticated",
-        "Authentication required"
-      );
-    }
+    for (
+      const pendingDoc of pendingSnap.docs
+    ) {
 
-    if (request.auth.token?.role !== "super_admin") {
-      throw new HttpsError(
-        "permission-denied",
-        "Super Admin access required"
-      );
-    }
-
-    // ------------------------------------------
-    // FETCH PENDING REFERRAL LINKS
-    // ------------------------------------------
-
-    const pendingSnap = await db
-      .collection("pendingReferralLinks")
-      .where("status", "==", "pending")
-      .get();
-
-    let processed = 0;
-    let failed = 0;
-
-    for (const pendingDoc of pendingSnap.docs) {
-
-      const pending = pendingDoc.data();
+      const pending =
+        pendingDoc.data();
 
       try {
 
-        await createReferral({
-          refereeOrgId: pending.refereeOrgId,
-          referralCode: pending.referralCode,
-        });
+      await createReferral({
+  refereeOrgId:
+    pending.refereeOrgId,
+
+  referralCode:
+    pending.referralCode,
+});
 
         await pendingDoc.ref.update({
           status: "processed",
-          processedAt: new Date().toISOString(),
+
+          processedAt:
+            new Date()
+              .toISOString(),
         });
 
-        processed++;
+      } catch (e) {
 
-      } catch (error) {
-
-        console.error(
+        console.log(
           "Referral processing failed:",
-          error
+          e
         );
 
         await pendingDoc.ref.update({
           status: "error",
-          error: error.message,
-          failedAt: new Date().toISOString(),
+
+          error:
+            e.message,
         });
 
-        failed++;
       }
     }
 
     return {
       success: true,
-      processed,
-      failed,
     };
   }
 );
